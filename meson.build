@@ -1423,6 +1423,18 @@ if features['cuda-interop'] and features['vulkan']
     sources += files('video/out/hwdec/hwdec_cuda_vk.c')
 endif
 
+tizen_esplus = get_option('tizen-esplus').require(
+    host_machine.system() == 'linux' and features['gl'],
+    error_message: 'needs linux and gl',
+)
+features += {'tizen-esplus': tizen_esplus.allowed()}
+if features['tizen-esplus']
+    sources += files('audio/out/ao_esplus.c',
+                     'video/decode/vd_esplus.c',
+                     'video/out/hwdec/hwdec_esplus.c',
+                     'video/out/tizen_esplus.c')
+endif
+
 android_media_ndk = get_option('android-media-ndk').require(
     features['android'] and cc.has_header_symbol('media/NdkImageReader.h', 'AIMAGE_FORMAT_PRIVATE')
 )

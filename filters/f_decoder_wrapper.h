@@ -113,6 +113,7 @@ struct mp_decoder_fns {
 extern const struct mp_decoder_fns vd_lavc;
 extern const struct mp_decoder_fns ad_lavc;
 extern const struct mp_decoder_fns ad_spdif;
+extern const struct mp_decoder_fns vd_esplus;
 extern const struct mp_decoder_fns ad_dsd;
 
 // Convenience wrapper for lavc based decoders. Treat lavc_state as private;

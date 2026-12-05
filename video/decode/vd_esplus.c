@@ -1,0 +1,319 @@
+#include <math.h>
+#include <string.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
+
+#include "common/av_common.h"
+#include "common/common.h"
+#include "common/msg.h"
+#include "demux/packet.h"
+#include "demux/stheader.h"
+#include "filters/f_decoder_wrapper.h"
+#include "filters/filter_internal.h"
+#include "video/hwdec.h"
+#include "video/mp_image.h"
+#include "video/out/tizen_esplus.h"
+
+#define REORDER_DEPTH 8
+
+struct priv {
+    struct mp_decoder public;
+    struct mp_log *log;
+    struct mp_codec_params *codec;
+    struct esplus *esplus;
+    struct mp_image_params params;
+    AVBSFContext *bsf;
+    AVPacket *in, *out;
+    struct demux_packet *held;
+    double pending[REORDER_DEPTH + 1];
+    int num_pending;
+    bool need_keyframe;
+    bool eof;
+};
+
+static const struct {
+    const char *codec;
+    int mime;
+    const char *bsf;
+} codecs[] = {
+    {"h264", 2, "h264_mp4toannexb"},
+    {"hevc", 3, "hevc_mp4toannexb"},
+    {"mpeg2video", 5, NULL},
+    {"mpeg4", 6, NULL},
+    {"vp8", 7, NULL},
+    {"vp9", 8, NULL},
+    {"av1", 10, NULL},
+};
+
+static void wakeup(void *ctx)
+{
+    mp_filter_wakeup(ctx);
+}
+
+static bool init_bsf(struct priv *p, const char *name)
+{
+    const AVBitStreamFilter *filter = av_bsf_get_by_name(name);
+    if (!filter || av_bsf_alloc(filter, &p->bsf) < 0)
+        return false;
+    AVCodecParameters *par = mp_codec_params_to_av(p->codec);
+    if (!par)
+        return false;
+    avcodec_parameters_copy(p->bsf->par_in, par);
+    avcodec_parameters_free(&par);
+    p->bsf->time_base_in = mp_get_codec_timebase(p->codec);
+    if (av_bsf_init(p->bsf) < 0)
+        return false;
+    p->in = av_packet_alloc();
+    p->out = av_packet_alloc();
+    return p->in && p->out;
+}
+
+static bool has_iso_config(const struct mp_codec_params *c)
+{
+    const uint8_t *d = c->extradata;
+    int size = c->extradata_size;
+    if (!size && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        size = c->lav_codecpar->extradata_size;
+    }
+    return d && size >= 4 && d[0] == 1;
+}
+
+static bool convert(struct priv *p, struct demux_packet *pkt)
+{
+    av_packet_unref(p->out);
+    if (!p->bsf)
+        return true;
+    mp_set_av_packet(p->in, pkt, &p->bsf->time_base_in);
+    AVPacket *ref = av_packet_clone(p->in);
+    mp_set_av_packet(p->in, NULL, NULL);
+    bool ok = ref && av_bsf_send_packet(p->bsf, ref) >= 0 &&
+              av_bsf_receive_packet(p->bsf, p->out) >= 0;
+    av_packet_free(&ref);
+    return ok;
+}
+
+static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
+{
+    const void *data = p->bsf ? p->out->data : pkt->buffer;
+    int len = p->bsf ? p->out->size : pkt->len;
+    double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
+}
+
+static void emit(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+
+    int best = 0;
+    for (int n = 1; n < p->num_pending; n++) {
+        if (p->pending[n] < p->pending[best])
+            best = n;
+    }
+    double pts = p->pending[best];
+    p->pending[best] = p->pending[--p->num_pending];
+
+    struct mp_image t = {0};
+    mp_image_set_params(&t, &p->params);
+    t.planes[3] = (void *)p->esplus;
+    struct mp_image *mpi = mp_image_new_custom_ref(&t, NULL, NULL);
+    MP_HANDLE_OOM(mpi);
+    mpi->pts = pts;
+    mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
+}
+
+static void process(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+
+    esplus_poll(p->esplus);
+
+    if (!mp_pin_in_needs_data(f->ppins[1]))
+        return;
+
+    if (p->num_pending > REORDER_DEPTH || (p->eof && p->num_pending)) {
+        emit(f);
+        return;
+    }
+
+    if (p->eof) {
+        p->eof = false;
+        esplus_submit_eos(p->esplus, ESPLUS_VIDEO);
+        mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
+        return;
+    }
+
+    if (!p->held) {
+        struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
+        if (frame.type == MP_FRAME_NONE)
+            return;
+        if (frame.type == MP_FRAME_EOF) {
+            p->eof = true;
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        if (frame.type != MP_FRAME_PACKET) {
+            MP_ERR(p, "unexpected frame type\n");
+            mp_frame_unref(&frame);
+            return;
+        }
+        struct demux_packet *pkt = frame.data;
+        if (p->need_keyframe && !pkt->keyframe) {
+            talloc_free(pkt);
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        p->need_keyframe = false;
+        if (!convert(p, pkt)) {
+            MP_WARN(p, "bitstream conversion failed, dropping packet\n");
+            talloc_free(pkt);
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        p->held = pkt;
+    }
+
+    switch (submit(p, p->held)) {
+    case ESPLUS_AGAIN:
+        return;
+    case ESPLUS_ERROR:
+        mp_filter_internal_mark_failed(f);
+        return;
+    case ESPLUS_OK:
+        break;
+    }
+    double pts = p->held->pts != MP_NOPTS_VALUE ? p->held->pts : p->held->dts;
+    if (pts != MP_NOPTS_VALUE)
+        p->pending[p->num_pending++] = pts;
+    TA_FREEP(&p->held);
+    mp_filter_internal_mark_progress(f);
+}
+
+static void reset(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+
+    TA_FREEP(&p->held);
+    p->num_pending = 0;
+    p->eof = false;
+    p->need_keyframe = true;
+    if (p->bsf)
+        av_bsf_flush(p->bsf);
+    esplus_flush(p->esplus, ESPLUS_VIDEO);
+}
+
+static void destroy(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+
+    TA_FREEP(&p->held);
+    av_bsf_free(&p->bsf);
+    av_packet_free(&p->in);
+    av_packet_free(&p->out);
+    if (p->esplus) {
+        esplus_set_wakeup(p->esplus, ESPLUS_VIDEO, NULL, NULL);
+        esplus_close(p->esplus, ESPLUS_VIDEO);
+        esplus_expect(ESPLUS_VIDEO, false);
+        esplus_put(p->esplus);
+    }
+}
+
+static const struct mp_filter_info vd_esplus_filter = {
+    .name = "vd_esplus",
+    .priv_size = sizeof(struct priv),
+    .process = process,
+    .reset = reset,
+    .destroy = destroy,
+};
+
+static struct mp_decoder *create(struct mp_filter *parent,
+                                 struct mp_codec_params *codec,
+                                 const char *decoder)
+{
+    int index = -1;
+    for (int n = 0; n < MP_ARRAY_SIZE(codecs); n++) {
+        if (codec->codec && strcmp(codec->codec, codecs[n].codec) == 0)
+            index = n;
+    }
+    if (index < 0 || codec->dovi_layer == 2)
+        return NULL;
+
+    struct mp_stream_info *info = mp_filter_find_stream_info(parent);
+    if (!info || !info->hwdec_devs)
+        return NULL;
+    struct hwdec_imgfmt_request req = {.imgfmt = IMGFMT_ESPLUS};
+    hwdec_devices_request_for_img_fmt(info->hwdec_devs, &req);
+    struct esplus_sink *sink = (struct esplus_sink *)hwdec_devices_get_by_imgfmt_and_type(
+        info->hwdec_devs, IMGFMT_ESPLUS, AV_HWDEVICE_TYPE_NONE);
+    if (!sink)
+        return NULL;
+
+    struct mp_filter *f = mp_filter_create(parent, &vd_esplus_filter);
+    if (!f)
+        return NULL;
+    mp_filter_add_pin(f, MP_PIN_IN, "in");
+    mp_filter_add_pin(f, MP_PIN_OUT, "out");
+    f->log = mp_log_new(f, parent->log, NULL);
+
+    struct priv *p = f->priv;
+    p->log = f->log;
+    p->codec = codec;
+    p->public.f = f;
+    p->need_keyframe = true;
+
+    if (codecs[index].bsf && has_iso_config(codec) && !init_bsf(p, codecs[index].bsf)) {
+        MP_ERR(p, "could not set up %s\n", codecs[index].bsf);
+        talloc_free(f);
+        return NULL;
+    }
+
+    int w = codec->lav_codecpar && codec->lav_codecpar->width ? codec->lav_codecpar->width : codec->disp_w;
+    int h = codec->lav_codecpar && codec->lav_codecpar->height ? codec->lav_codecpar->height : codec->disp_h;
+    if (w <= 0 || h <= 0) {
+        talloc_free(f);
+        return NULL;
+    }
+
+    p->esplus = esplus_get(f->log);
+    if (!p->esplus) {
+        talloc_free(f);
+        return NULL;
+    }
+    esplus_expect(ESPLUS_VIDEO, true);
+    esplus_set_wakeup(p->esplus, ESPLUS_VIDEO, wakeup, f);
+
+    struct esplus_video_info vi = {
+        .mime = codecs[index].mime,
+        .w = w,
+        .h = h,
+        .fps_num = codec->fps > 0 ? lrint(codec->fps * 1000) : 0,
+        .fps_den = codec->fps > 0 ? 1000 : 0,
+    };
+    if (!p->bsf && codec->extradata_size > 0) {
+        vi.codec_data = codec->extradata;
+        vi.codec_data_len = codec->extradata_size;
+    }
+    if (!esplus_video_open(p->esplus, &vi)) {
+        talloc_free(f);
+        return NULL;
+    }
+
+    p->params = (struct mp_image_params){
+        .imgfmt = IMGFMT_ESPLUS,
+        .w = codec->disp_w > 0 ? codec->disp_w : w,
+        .h = codec->disp_h > 0 ? codec->disp_h : h,
+        .p_w = codec->par_w > 0 ? codec->par_w : 1,
+        .p_h = codec->par_h > 0 ? codec->par_h : 1,
+        .color = codec->color,
+        .repr = codec->repr,
+        .chroma_location = codec->chroma_location,
+        .rotate = codec->rotate,
+    };
+    MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
+    return &p->public;
+}
+
+const struct mp_decoder_fns vd_esplus = {
+    .create = create,
+};

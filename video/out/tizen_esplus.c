@@ -1,7 +1,10 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "common/common.h"
 #include "common/msg.h"
@@ -150,7 +153,7 @@ static void wake(struct esplus *e, int type)
 static void on_error(int code, void *ud)
 {
     struct esplus *e = ud;
-    mp_err(e->log, "error 0x%x\n", code);
+    mp_err(e->log, "error 0x%x (thread %lu)\n", code, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
@@ -170,7 +173,7 @@ static void on_eos(void *ud)
 static void on_conflict(void *ud)
 {
     struct esplus *e = ud;
-    mp_err(e->log, "lost the decoder to another player\n");
+    mp_err(e->log, "lost the decoder to another player (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
@@ -188,7 +191,7 @@ static void on_ready(int type, void *ud)
 static void on_prepared(bool ok, void *ud)
 {
     struct esplus *e = ud;
-    mp_verbose(e->log, "prepare done ok=%d\n", ok);
+    mp_verbose(e->log, "prepare done ok=%d (thread %lu)\n", ok, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->prepare_result, ok ? 1 : -1);
     if (!ok)
         mp_err(e->log, "prepare failed\n");
@@ -297,6 +300,50 @@ void esplus_expect(enum esplus_stream type, bool on)
     mp_mutex_unlock(&lock);
 }
 
+/* The display bind can run on the embedding app's main (Ecore) thread: plyn's
+ * probe found set_ecore_display must be called there. The app passes a runner
+ * in the environment before mpv_create:
+ *   MPV_ESPLUS_RUNNER=<hex address of int run(void (*fn)(void *), void *arg, int timeout_ms)>
+ * run() executes fn(arg) on the main thread and returns 0 when it ran, or
+ * nonzero on timeout. MPV_ESPLUS_BIND=mpv keeps the call on mpv's thread. */
+struct bind_call {
+    struct esplus *e;
+    int rc;
+    unsigned long tid;
+};
+
+static void bind_now(void *arg)
+{
+    struct bind_call *c = arg;
+    c->tid = (unsigned long)syscall(SYS_gettid);
+    c->rc = fn.set_ecore_display(c->e->h, DISPLAY_OVERLAY, c->e->window, 0, 0,
+                                 c->e->win_w, c->e->win_h);
+}
+
+static void bind_display(struct esplus *e)
+{
+    struct bind_call c = {.e = e, .rc = -1};
+    const char *mode = getenv("MPV_ESPLUS_BIND");
+    const char *runner = getenv("MPV_ESPLUS_RUNNER");
+    int (*run)(void (*)(void *), void *, int) = NULL;
+    if (runner && *runner && !(mode && !strcmp(mode, "mpv")))
+        run = (int (*)(void (*)(void *), void *, int))(uintptr_t)strtoull(runner, NULL, 16);
+    unsigned long me = (unsigned long)syscall(SYS_gettid);
+    if (run) {
+        int r = run(bind_now, &c, 3000);
+        if (r) {
+            MP_ERR(e, "set_ecore_display: main-thread runner gave up (%d)\n", r);
+            return;
+        }
+    } else {
+        bind_now(&c);
+    }
+    MP_VERBOSE(e, "set_ecore_display(%p %dx%d) on %s thread %lu (mpv thread %lu) -> %d\n",
+               e->window, e->win_w, e->win_h, run ? "main" : "mpv", c.tid, me, c.rc);
+    if (c.rc)
+        MP_ERR(e, "set_ecore_display failed (%d)\n", c.rc);
+}
+
 static bool ensure_open(struct esplus *e)
 {
     if (e->h)
@@ -324,8 +371,7 @@ static bool ensure_open(struct esplus *e)
         e->h = NULL;
         return false;
     }
-    if (fn.set_ecore_display(e->h, DISPLAY_OVERLAY, e->window, 0, 0, e->win_w, e->win_h))
-        MP_ERR(e, "set_ecore_display failed\n");
+    bind_display(e);
     if (fn.set_display_mode(e->h, MODE_DST_ROI))
         MP_WARN(e, "set_display_mode(DST_ROI) failed\n");
     fn.set_display_visible(e->h, true);

@@ -97,6 +97,15 @@ struct esplus {
     bool configured[2];
     bool preparing, prepared, started, play, paused;
     bool seek_pending;
+    // submit_packet runs without `lock` (it may block). Anything that changes
+    // the player under it (seek, deactivate, stop/close/destroy) first waits
+    // until no submit is in flight: plyn's verified Tizen 9 sink does every
+    // call from one thread. `closing` stops new submits during a teardown.
+    int inflight;
+    bool closing;
+    // One seek at a time: esplusplayer_seek -> ready_to_seek -> feed ->
+    // seek_done. A second seek waits (bounded) for the first one's seek_done.
+    atomic_bool seeking;
     int submitted[2];
     atomic_bool ready[2];
     atomic_int prepare_result;
@@ -223,12 +232,51 @@ static void on_prepared(bool ok, void *ud)
 
 static void on_ready_to_seek(int type, uint64_t time, void *ud)
 {
+    struct esplus *e = ud;
+    mp_verbose(e->log, "ready_to_seek %s at %llu ms (thread %lu)\n", type ? "video" : "audio",
+               (unsigned long long)time, (unsigned long)syscall(SYS_gettid));
     on_ready(type, ud);
 }
 
 static void on_seek_done(void *ud)
 {
+    struct esplus *e = ud;
+    atomic_store(&e->seeking, false);
+    mp_verbose(e->log, "seek_done (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
     wake(ud, -1);
+}
+
+// Called with `lock` held; drops it while waiting. Returns with it held.
+static void wait_idle(struct esplus *e, const char *why)
+{
+    int64_t t0 = mp_time_ns(), end = t0 + MP_TIME_MS_TO_NS(1000);
+    if (!e->inflight)
+        return;
+    while (e->inflight && mp_time_ns() < end) {
+        mp_mutex_unlock(&lock);
+        mp_sleep_ns(MP_TIME_MS_TO_NS(1));
+        mp_mutex_lock(&lock);
+    }
+    if (e->inflight)
+        MP_WARN(e, "%s: %d submit(s) still in flight after 1000 ms\n", why, e->inflight);
+    else
+        MP_VERBOSE(e, "%s: waited %.1f ms for in-flight submits\n", why, (mp_time_ns() - t0) / 1e6);
+}
+
+static void wait_seek_done(struct esplus *e)
+{
+    int64_t t0 = mp_time_ns(), end = t0 + MP_TIME_MS_TO_NS(1500);
+    if (!atomic_load(&e->seeking))
+        return;
+    while (atomic_load(&e->seeking) && mp_time_ns() < end) {
+        mp_mutex_unlock(&lock);
+        mp_sleep_ns(MP_TIME_MS_TO_NS(5));
+        mp_mutex_lock(&lock);
+    }
+    if (atomic_load(&e->seeking))
+        MP_WARN(e, "previous seek gave no seek_done in 1500 ms: seeking again anyway\n");
+    else
+        MP_VERBOSE(e, "previous seek done after %.1f ms wait\n", (mp_time_ns() - t0) / 1e6);
 }
 
 struct esplus *esplus_get(struct mp_log *log)
@@ -251,8 +299,15 @@ struct esplus *esplus_get(struct mp_log *log)
 
 static void teardown(struct esplus *e)
 {
+    if (!e->h || e->closing)
+        return;
+    e->closing = true;
+    wait_idle(e, "teardown");
+    e->closing = false;
     if (!e->h)
         return;
+    MP_VERBOSE(e, "teardown: stop/close/destroy (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
+    atomic_store(&e->seeking, false);
     fn.stop(e->h);
     fn.close(e->h);
     fn.destroy(e->h);
@@ -272,6 +327,12 @@ void esplus_put(struct esplus *e)
         return;
     mp_mutex_lock(&lock);
     if (--e->refs == 0) {
+        // Another thread may be inside teardown (waiting, lock dropped): let it finish.
+        while (e->closing) {
+            mp_mutex_unlock(&lock);
+            mp_sleep_ns(MP_TIME_MS_TO_NS(1));
+            mp_mutex_lock(&lock);
+        }
         teardown(e);
         mp_mutex_destroy(&e->cb_lock);
         mp_mutex_destroy(&e->roi_lock);
@@ -487,7 +548,9 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
     if (e->configured[type]) {
         e->configured[type] = false;
         if (e->configured[!type] && e->prepared) {
-            fn.deactivate(e->h, type);
+            wait_idle(e, "deactivate");
+            if (e->h)
+                fn.deactivate(e->h, type);
         } else if (!e->configured[!type]) {
             teardown(e);
         }
@@ -540,17 +603,28 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
-    if (atomic_load(&e->failed) || !e->h || !e->configured[type])
+    if (atomic_load(&e->failed) || !e->h || e->closing || !e->configured[type])
         goto done;
     maybe_prepare(e);
     advance(e);
     if (e->seek_pending) {
         uint64_t ms = pts > 0 ? llrint(pts * 1e3) : 0;
-        MP_VERBOSE(e, "seek to %.3f\n", ms / 1e3);
+        // A previous seek finishes only once it is fed, so wait for its
+        // seek_done BEFORE stopping the feed; then stop feeding and wait for
+        // the other stream's submit. Both waits drop `lock`: re-check after.
+        wait_seek_done(e);
         atomic_store(&e->ready[0], false);
         atomic_store(&e->ready[1], false);
+        wait_idle(e, "seek");
+        res = ESPLUS_AGAIN;
+        if (atomic_load(&e->failed) || !e->h || e->closing || !e->seek_pending)
+            goto done;
+        MP_VERBOSE(e, "seek to %.3f (%s thread %lu)\n", ms / 1e3, type ? "video" : "audio",
+                   (unsigned long)syscall(SYS_gettid));
+        atomic_store(&e->seeking, true);
         if (fn.seek(e->h, ms)) {
             MP_ERR(e, "seek failed\n");
+            atomic_store(&e->seeking, false);
             atomic_store(&e->failed, true);
             goto done;
         }
@@ -561,6 +635,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         goto done;
     void *h = e->h;
     int count = e->submitted[type]++;
+    e->inflight++;
     mp_mutex_unlock(&lock);
 
     es_packet pkt = {
@@ -573,6 +648,9 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
+    mp_mutex_lock(&lock);
+    e->inflight--;
+    mp_mutex_unlock(&lock);
     if (count < 3 || took > MP_TIME_MS_TO_NS(100))
         MP_VERBOSE(e, "submit %s %d bytes pts %.3f -> %d in %.1f ms\n",
                    type ? "video" : "audio", len, pts, r, took / 1e6);

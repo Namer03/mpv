@@ -81,7 +81,9 @@ cmake_dep() {
 }
 
 fetch mbedtls https://github.com/Mbed-TLS/mbedtls.git v3.6.4
-cmake_dep mbedtls -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF
+# gcc 14 (webOS buildroot) raises a false -Warray-bounds in ctr_drbg.c, and
+# mbedTLS makes warnings fatal by default.
+cmake_dep mbedtls -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DMBEDTLS_FATAL_WARNINGS=OFF
 
 fetch libxml2 https://gitlab.gnome.org/GNOME/libxml2.git v2.14.5
 cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \

@@ -2,8 +2,8 @@
 set -eu
 
 sdk=${TIZEN_CROSS_SDK:-$HOME/.cache/webos-toolchain/sdk/arm-webos-linux-gnueabi_sdk-buildroot}
-cross=$sdk/bin/arm-linux-
-jobs=$(nproc)
+cross=${TIZEN_CROSS_PREFIX:-$sdk/bin/arm-linux-}
+jobs=${JOBS:-$(nproc)}
 
 src=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK:-$src/tizen-build}
@@ -125,7 +125,7 @@ meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disable
     -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
     -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false
 
-fetch libplacebo https://github.com/haasn/libplacebo.git master
+fetch libplacebo https://github.com/haasn/libplacebo.git 018a3bb0c9883b9967843f75ca00cf44705c8b1c
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \

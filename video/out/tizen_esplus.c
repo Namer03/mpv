@@ -136,6 +136,29 @@ static bool load(struct mp_log *log)
     SYM(set_resource_conflicted_cb) SYM(set_ready_to_prepare_cb)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
 #undef SYM
+    // Struct layouts differ between esplusplayer versions. Where the library
+    // states its own sizes, refuse a mismatch rather than corrupt memory
+    // (retail Tizen 9 armv7: 48 / 36 / 24, as plyn measured). A library
+    // without these symbols (older firmware) is accepted and logged.
+    static const struct { const char *sym; size_t ours; } sizes[] = {
+        {"get_size_of_esplusplayer_es_packet", sizeof(es_packet)},
+        {"get_size_of_esplusplayer_video_stream_info", sizeof(es_video_info)},
+        {"get_size_of_esplusplayer_audio_stream_info", sizeof(es_audio_info)},
+    };
+    for (int n = 0; n < MP_ARRAY_SIZE(sizes); n++) {
+        size_t (*get)(void) = (size_t (*)(void))dlsym(lib, sizes[n].sym);
+        if (!get) {
+            mp_info(log, "esplus: %s missing, layout %zu bytes unchecked\n",
+                    sizes[n].sym, sizes[n].ours);
+            continue;
+        }
+        size_t theirs = get();
+        mp_info(log, "esplus: %s = %zu, ours %zu\n", sizes[n].sym, theirs, sizes[n].ours);
+        if (theirs != sizes[n].ours) {
+            mp_err(log, "esplus: struct layout mismatch, refusing esplusplayer\n");
+            return false;
+        }
+    }
     loaded = 1;
     return true;
 }

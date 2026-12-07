@@ -449,8 +449,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     if (gl && !esplus_gl(p->esplus)) {
         // The player was already open on the plane (audio came first).
         MP_WARN(p, "the TV player was already set up for its video plane: "
-                "mpv does not draw this video
-");
+                "mpv does not draw this video\n");
         gl = p->gl = false;
     }
 

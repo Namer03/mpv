@@ -407,6 +407,8 @@ static void on_decoded(const void *pkt, void *ud)
         fn.decoded_buffer_destroy(h, (void *)pkt);
 }
 
+static void gl_report(struct esplus *e, int64_t now);
+
 // Called with `lock` held, from mpv's threads (never the callback thread).
 static void probe_report(struct esplus *e)
 {

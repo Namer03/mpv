@@ -62,4 +62,21 @@ double esplus_time(struct esplus *e);
 // Decoded-frame probe (MPV_ESPLUS_DECODED): a kept frame's tbm surface for
 // one GL import test on the render thread, then its result.
 void *esplus_probe_take(struct esplus *e);
+
+// mpv draws the video (MPV_ESPLUS_VIDEO=gl). A frame holds one of the TV
+// player's buffers and a session reference until esplus_frame_release().
+struct esplus_frame {
+    struct esplus *e;
+    void *pkt, *surf;   // esplusplayer packet, its tbm surface
+    double pts, dur;    // seconds
+    int w, h;           // surface size
+    unsigned gen;
+};
+void esplus_video_mode(int gl);   // vd_esplus: -1 the environment, 0 plane, 1 mpv draws
+bool esplus_gl(struct esplus *e);
+bool esplus_frame_pop(struct esplus *e, struct esplus_frame *f);
+bool esplus_frame_valid(const struct esplus_frame *f);
+void esplus_frame_release(struct esplus_frame *f);
+bool esplus_video_eos(struct esplus *e);
+void esplus_gl_size(int w, int h);   // scale target for MPV_ESPLUS_GLBUF=scale
 void esplus_probe_done(struct esplus *e, const char *result);

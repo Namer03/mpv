@@ -30,6 +30,10 @@ struct priv {
     int num_pending;
     bool need_keyframe;
     bool eof;
+    // mpv draws the video (MPV_ESPLUS_VIDEO=gl): the TV player's decoded
+    // frames are output instead of placeholders for the video plane.
+    bool gl;
+    bool eos_sent;
 };
 
 static const struct {
@@ -127,9 +131,110 @@ static void emit(struct mp_filter *f)
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
 }
 
+static void release_gl(void *arg)
+{
+    struct esplus_frame *fr = arg;
+    esplus_frame_release(fr);
+    talloc_free(fr);
+}
+
+static void emit_gl(struct mp_filter *f, struct esplus_frame *fr)
+{
+    struct priv *p = f->priv;
+
+    struct esplus_frame *keep = talloc_memdup(NULL, fr, sizeof(*fr));
+    struct mp_image t = {0};
+    mp_image_set_params(&t, &p->params);
+    t.planes[3] = (void *)keep;
+    struct mp_image *mpi = mp_image_new_custom_ref(&t, keep, release_gl);
+    if (!mpi) {
+        release_gl(keep);
+        return;
+    }
+    mpi->pts = fr->pts;
+    mpi->pkt_duration = fr->dur > 0 ? fr->dur : -1;
+    mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
+}
+
+// Feed packets whenever the TV takes them (its buffer says when it is full),
+// and output each frame it hands back as mpv asks for one.
+static void process_gl(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+
+    esplus_poll(p->esplus);
+
+    if (mp_pin_in_needs_data(f->ppins[1])) {
+        struct esplus_frame fr;
+        if (esplus_frame_pop(p->esplus, &fr)) {
+            emit_gl(f, &fr);
+        } else if (p->eos_sent && esplus_video_eos(p->esplus)) {
+            p->eos_sent = false;
+            mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
+            return;
+        }
+    }
+
+    if (p->eof) {
+        p->eof = false;
+        p->eos_sent = true;
+        esplus_submit_eos(p->esplus, ESPLUS_VIDEO);
+        return;
+    }
+    if (p->eos_sent)
+        return;
+
+    if (!p->held) {
+        struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
+        if (frame.type == MP_FRAME_NONE)
+            return;
+        if (frame.type == MP_FRAME_EOF) {
+            p->eof = true;
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        if (frame.type != MP_FRAME_PACKET) {
+            MP_ERR(p, "unexpected frame type\n");
+            mp_frame_unref(&frame);
+            return;
+        }
+        struct demux_packet *pkt = frame.data;
+        if (p->need_keyframe && !pkt->keyframe) {
+            talloc_free(pkt);
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        p->need_keyframe = false;
+        if (!convert(p, pkt)) {
+            MP_WARN(p, "bitstream conversion failed, dropping packet\n");
+            talloc_free(pkt);
+            mp_filter_internal_mark_progress(f);
+            return;
+        }
+        p->held = pkt;
+    }
+
+    switch (submit(p, p->held)) {
+    case ESPLUS_AGAIN:
+        return;
+    case ESPLUS_ERROR:
+        mp_filter_internal_mark_failed(f);
+        return;
+    case ESPLUS_OK:
+        break;
+    }
+    TA_FREEP(&p->held);
+    mp_filter_internal_mark_progress(f);
+}
+
 static void process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
+
+    if (p->gl) {
+        process_gl(f);
+        return;
+    }
 
     esplus_poll(p->esplus);
 
@@ -201,6 +306,7 @@ static void reset(struct mp_filter *f)
     TA_FREEP(&p->held);
     p->num_pending = 0;
     p->eof = false;
+    p->eos_sent = false;
     p->need_keyframe = true;
     if (p->bsf)
         av_bsf_flush(p->bsf);
@@ -221,6 +327,7 @@ static void destroy(struct mp_filter *f)
         esplus_expect(ESPLUS_VIDEO, false);
         esplus_put(p->esplus);
     }
+    esplus_video_mode(-1);
 }
 
 static const struct mp_filter_info vd_esplus_filter = {
@@ -249,6 +356,27 @@ static struct mp_decoder *create(struct mp_filter *parent,
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
     if (!info || !info->hwdec_devs)
         return NULL;
+
+    // mpv draws the video (MPV_ESPLUS_VIDEO=gl, Nuvio's "mpv video output"):
+    // SDR only. The frames come back 8-bit NV12 (S95C probe, 4K HDR10 too)
+    // and mpv's GL layer has no HDR path, so HDR files stay on the plane.
+    const char *vm = getenv("MPV_ESPLUS_VIDEO");
+    bool gl = vm && !strcmp(vm, "gl");
+    if (gl && (codec->color.transfer == PL_COLOR_TRC_PQ ||
+               codec->color.transfer == PL_COLOR_TRC_HLG)) {
+        mp_info(parent->log, "esplus: HDR video stays on the TV's video plane\n");
+        gl = false;
+    }
+    if (gl) {
+        struct hwdec_imgfmt_request rq = {.imgfmt = IMGFMT_ESPLUS_GL};
+        hwdec_devices_request_for_img_fmt(info->hwdec_devs, &rq);
+        if (!hwdec_devices_get_by_imgfmt_and_type(info->hwdec_devs, IMGFMT_ESPLUS_GL,
+                                                  AV_HWDEVICE_TYPE_NONE)) {
+            mp_warn(parent->log, "esplus: mpv cannot draw the TV's frames here "
+                    "(no GL/EGL image support), using the video plane\n");
+            gl = false;
+        }
+    }
     struct hwdec_imgfmt_request req = {.imgfmt = IMGFMT_ESPLUS};
     hwdec_devices_request_for_img_fmt(info->hwdec_devs, &req);
     struct esplus_sink *sink = (struct esplus_sink *)hwdec_devices_get_by_imgfmt_and_type(
@@ -282,8 +410,21 @@ static struct mp_decoder *create(struct mp_filter *parent,
         return NULL;
     }
 
+    p->gl = gl;
+    if (gl) {
+        // The scale target (MPV_ESPLUS_GLBUF=scale): the picture fitted into 1080p.
+        int sw = w, sh = h;
+        if (sw > 1920 || sh > 1080) {
+            double k = MPMIN(1920.0 / sw, 1080.0 / sh);
+            sw = (int)(sw * k) & ~1;
+            sh = (int)(sh * k) & ~1;
+        }
+        esplus_gl_size(sw, sh);
+    }
+    esplus_video_mode(gl);
     p->esplus = esplus_get(f->log);
     if (!p->esplus) {
+        esplus_video_mode(-1);
         talloc_free(f);
         return NULL;
     }
@@ -305,9 +446,17 @@ static struct mp_decoder *create(struct mp_filter *parent,
         talloc_free(f);
         return NULL;
     }
+    if (gl && !esplus_gl(p->esplus)) {
+        // The player was already open on the plane (audio came first).
+        MP_WARN(p, "the TV player was already set up for its video plane: "
+                "mpv does not draw this video
+");
+        gl = p->gl = false;
+    }
 
     p->params = (struct mp_image_params){
-        .imgfmt = IMGFMT_ESPLUS,
+        .imgfmt = gl ? IMGFMT_ESPLUS_GL : IMGFMT_ESPLUS,
+        .hw_subfmt = gl ? IMGFMT_NV12 : 0,
         .w = codec->disp_w > 0 ? codec->disp_w : w,
         .h = codec->disp_h > 0 ? codec->disp_h : h,
         .p_w = codec->par_w > 0 ? codec->par_w : 1,
@@ -317,7 +466,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .chroma_location = codec->chroma_location,
         .rotate = codec->rotate,
     };
-    MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
+    if (gl)
+        MP_INFO(p, "%s %dx%d decoded by the TV, drawn by mpv\n", codec->codec, w, h);
+    else
+        MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
     return &p->public;
 }
 

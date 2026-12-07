@@ -1432,6 +1432,7 @@ if features['tizen-esplus']
     sources += files('audio/out/ao_esplus.c',
                      'video/decode/vd_esplus.c',
                      'video/out/hwdec/hwdec_esplus.c',
+                     'video/out/hwdec/hwdec_esplus_gl.c',
                      'video/out/tizen_esplus.c')
 endif
 

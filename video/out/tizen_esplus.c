@@ -89,6 +89,7 @@ static struct {
     int (*set_media_packet_video_decoded_cb)(void *, void (*)(const void *, void *), void *);
     int (*decoded_buffer_destroy)(void *, void *);
     int (*get_render_time_offset)(void *, int, int64_t *);
+    int (*set_video_frame_buffer_scale_resolution)(void *, uint32_t, uint32_t);
 } fn;
 
 // libtbm, for the probe's surface checks (optional).
@@ -99,7 +100,13 @@ static struct {
     uint32_t (*format)(void *);
 } tbm;
 
-enum { FRAME_BUFFER_REFERENCE = 2 };
+enum {
+    FRAME_BUFFER_COPY = 1,
+    FRAME_BUFFER_REFERENCE = 2,
+    FRAME_BUFFER_SCALE = 3,
+};
+
+#define ESPLUS_FQ 16
 
 struct esplus {
     struct mp_log *log;
@@ -145,11 +152,37 @@ struct esplus {
     uint64_t probe_last_pts;
     void *probe_keep, *probe_keep_surf;
     bool probe_kept, probe_tested, offset_logged;
+    // mpv draws the video (MPV_ESPLUS_VIDEO=gl, vd_esplus decides per file):
+    // esplusplayer hands every decoded frame back (no plane is bound), the
+    // frames wait here for vd_esplus, and mpv's renderer draws them through
+    // hwdec_esplus_gl. `gen` changes when the player goes away, so a frame
+    // from an older player is never returned to (or drawn from) a new one.
+    int gl;
+    int glbuf;
+    int gl_w, gl_h;
+    atomic_uint gen;
+    mp_mutex fq_lock;
+    struct esplus_qframe {
+        void *pkt, *surf;
+        uint64_t pts, dur;
+        int w, h;
+        unsigned gen;
+    } fq[ESPLUS_FQ];
+    int fq_n;
+    int gl_held;
+    atomic_bool eos_seen;
+    int st_in, st_out, st_drop_seek, st_drop_full, st_ret, st_out_win, st_in_win;
+    int64_t st_t;
+    uint64_t st_last_pts;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
 static struct esplus *session;
 static bool expected[2];
+// vd_esplus's choice for the next player: -1 none (the environment decides),
+// 0 the video plane, 1 mpv draws the video.
+static int want_gl = -1;
+static int gl_size_w = 1920, gl_size_h = 1080;   // MPV_ESPLUS_GLBUF=scale target
 static int loaded;
 
 // Opt-in switches for the embedding app, read from the environment. Unset
@@ -191,6 +224,7 @@ static bool load(struct mp_log *log)
 #define OPT(name) *(void **)&fn.name = dlsym(lib, "esplusplayer_" #name);
     OPT(set_video_frame_buffer_type) OPT(set_media_packet_video_decoded_cb)
     OPT(decoded_buffer_destroy) OPT(get_render_time_offset)
+    OPT(set_video_frame_buffer_scale_resolution)
 #undef OPT
     void *tl = dlopen("libtbm.so.1", RTLD_LAZY);
     if (!tl)
@@ -262,6 +296,8 @@ static void on_eos(void *ud)
 {
     struct esplus *e = ud;
     mp_verbose(e->log, "eos\n");
+    atomic_store(&e->eos_seen, true);
+    wake(e, ESPLUS_VIDEO);
 }
 
 static void on_conflict(void *ud)
@@ -385,6 +421,8 @@ static void probe_report(struct esplus *e)
                 (long long)v, rv, (long long)a, ra);
         e->offset_logged = true;
     }
+    if (e->gl)
+        gl_report(e, now);
     if (!e->probe)
         return;
     if (!e->probe_win_t) {
@@ -450,6 +488,169 @@ void esplus_probe_done(struct esplus *e, const char *result)
     probe_release(e);
 }
 
+// ---- mpv draws the video (MPV_ESPLUS_VIDEO=gl) ----
+
+static void on_frame_gl(const void *pkt, void *ud)
+{
+    struct esplus *e = ud;
+    void *h = e->h;
+    uint32_t w[6];   // the packet is 24 bytes (checked in libesplusplayer.so)
+    memcpy(w, pkt, sizeof(w));
+    int at;
+    void *surf = probe_surface(w, &at);
+    bool keep = false;
+    mp_mutex_lock(&e->fq_lock);
+    e->st_in++;
+    if (!surf) {
+        e->st_drop_full++;
+    } else if (e->seek_pending) {
+        e->st_drop_seek++;   // decoded before the seek: not wanted
+    } else if (e->fq_n >= ESPLUS_FQ) {
+        e->st_drop_full++;
+    } else {
+        e->fq[e->fq_n++] = (struct esplus_qframe){
+            .pkt = (void *)pkt, .surf = surf,
+            .pts = w[0] | ((uint64_t)w[1] << 32),
+            .dur = w[2] | ((uint64_t)w[3] << 32),
+            .w = tbm.width ? (int)tbm.width(surf) : 0,
+            .h = tbm.height ? (int)tbm.height(surf) : 0,
+            .gen = atomic_load(&e->gen),
+        };
+        e->st_last_pts = e->fq[e->fq_n - 1].pts;
+        keep = true;
+    }
+    mp_mutex_unlock(&e->fq_lock);
+    if (!keep && h && fn.decoded_buffer_destroy)
+        fn.decoded_buffer_destroy(h, (void *)pkt);
+    if (keep)
+        wake(e, ESPLUS_VIDEO);
+}
+
+// Drop the queued frames (seek, teardown). Never with `fq_lock` held.
+static void gl_drop_queue(struct esplus *e, bool give_back)
+{
+    struct esplus_qframe q[ESPLUS_FQ];
+    int n;
+    mp_mutex_lock(&e->fq_lock);
+    n = e->fq_n;
+    memcpy(q, e->fq, n * sizeof(q[0]));
+    e->fq_n = 0;
+    mp_mutex_unlock(&e->fq_lock);
+    unsigned g = atomic_load(&e->gen);
+    for (int i = 0; i < n; i++) {
+        if (give_back && e->h && q[i].gen == g && fn.decoded_buffer_destroy)
+            fn.decoded_buffer_destroy(e->h, q[i].pkt);
+    }
+}
+
+void esplus_video_mode(int gl)
+{
+    mp_mutex_lock(&lock);
+    want_gl = gl;
+    mp_mutex_unlock(&lock);
+}
+
+void esplus_gl_size(int w, int h)
+{
+    mp_mutex_lock(&lock);
+    gl_size_w = w > 0 ? w : 1920;
+    gl_size_h = h > 0 ? h : 1080;
+    if (session) {
+        session->gl_w = gl_size_w;
+        session->gl_h = gl_size_h;
+    }
+    mp_mutex_unlock(&lock);
+}
+
+bool esplus_gl(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool r = e->h && e->gl;
+    mp_mutex_unlock(&lock);
+    return r;
+}
+
+bool esplus_frame_pop(struct esplus *e, struct esplus_frame *f)
+{
+    bool got = false;
+    unsigned g = atomic_load(&e->gen);
+    mp_mutex_lock(&e->fq_lock);
+    while (e->fq_n && !got) {
+        struct esplus_qframe q = e->fq[0];
+        memmove(&e->fq[0], &e->fq[1], (e->fq_n - 1) * sizeof(e->fq[0]));
+        e->fq_n--;
+        if (q.gen != g)
+            continue;   // from a player that is gone
+        *f = (struct esplus_frame){
+            .e = e, .pkt = q.pkt, .surf = q.surf,
+            .pts = q.pts / 1e3, .dur = q.dur / 1e3,
+            .w = q.w, .h = q.h, .gen = q.gen,
+        };
+        e->gl_held++;
+        e->st_out++;
+        got = true;
+    }
+    mp_mutex_unlock(&e->fq_lock);
+    if (got) {
+        mp_mutex_lock(&lock);
+        e->refs++;   // the frame keeps the session alive
+        mp_mutex_unlock(&lock);
+    }
+    return got;
+}
+
+bool esplus_frame_valid(const struct esplus_frame *f)
+{
+    return f && f->e && atomic_load(&f->e->gen) == f->gen;
+}
+
+void esplus_frame_release(struct esplus_frame *f)
+{
+    struct esplus *e = f->e;
+    if (!e)
+        return;
+    mp_mutex_lock(&lock);
+    if (e->h && atomic_load(&e->gen) == f->gen && fn.decoded_buffer_destroy)
+        fn.decoded_buffer_destroy(e->h, f->pkt);
+    mp_mutex_unlock(&lock);
+    mp_mutex_lock(&e->fq_lock);
+    e->gl_held--;
+    e->st_ret++;
+    mp_mutex_unlock(&e->fq_lock);
+    f->e = NULL;
+    esplus_put(e);
+}
+
+bool esplus_video_eos(struct esplus *e)
+{
+    return atomic_load(&e->eos_seen);
+}
+
+// Called with `lock` held (probe_report).
+static void gl_report(struct esplus *e, int64_t now)
+{
+    if (!e->st_t) {
+        e->st_t = now;
+        return;
+    }
+    if (now - e->st_t < MP_TIME_S_TO_NS(5))
+        return;
+    double secs = (now - e->st_t) / 1e9;
+    uint64_t ms = 0;
+    fn.get_playing_time(e->h, &ms);
+    mp_mutex_lock(&e->fq_lock);
+    int in = e->st_in - e->st_in_win, out = e->st_out - e->st_out_win;
+    MP_INFO(e, "mpv video: %d frames in (%.1f fps), %d to mpv, %d back to the "
+            "TV; dropped %d at seeks, %d no room; queued %d, held by mpv %d; "
+            "newest frame %+lld ms vs playing time\n",
+            in, in / secs, out, e->st_ret, e->st_drop_seek, e->st_drop_full,
+            e->fq_n, e->gl_held, (long long)e->st_last_pts - (long long)ms);
+    e->st_in_win = e->st_in;
+    e->st_out_win = e->st_out;
+    mp_mutex_unlock(&e->fq_lock);
+    e->st_t = now;
+}
+
 // Called with `lock` held; drops it while waiting. Returns with it held.
 static void wait_idle(struct esplus *e, const char *why)
 {
@@ -494,6 +695,7 @@ struct esplus *esplus_get(struct mp_log *log)
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
             mp_mutex_init(&session->probe_lock);
+            mp_mutex_init(&session->fq_lock);
         }
         e = session;
         e->refs++;
@@ -514,6 +716,10 @@ static void teardown(struct esplus *e)
     MP_VERBOSE(e, "teardown: stop/close/destroy (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->seeking, false);
     probe_release(e);
+    if (e->gl) {
+        gl_drop_queue(e, true);
+        atomic_fetch_add(&e->gen, 1);   // frames mpv still holds are not given back
+    }
     fn.stop(e->h);
     fn.close(e->h);
     fn.destroy(e->h);
@@ -521,6 +727,8 @@ static void teardown(struct esplus *e)
     e->preparing = e->prepared = e->started = e->seek_pending = false;
     e->offset_logged = false;
     e->probe_win_t = 0;
+    e->st_t = 0;
+    atomic_store(&e->eos_seen, false);
     mp_mutex_lock(&e->probe_lock);
     e->probe_tested = false;
     mp_mutex_unlock(&e->probe_lock);
@@ -549,6 +757,7 @@ void esplus_put(struct esplus *e)
         mp_mutex_destroy(&e->cb_lock);
         mp_mutex_destroy(&e->roi_lock);
         mp_mutex_destroy(&e->probe_lock);
+        mp_mutex_destroy(&e->fq_lock);
         talloc_free(e);
         session = NULL;
     }
@@ -654,13 +863,30 @@ static void read_switches(struct esplus *e)
     e->probe = pr ? atoi(pr) : 0;
     if (e->probe < 0 || e->probe > 2)
         e->probe = 0;
+    // Only vd_esplus's choice (made per file: SDR, GL image support) turns
+    // it on; a player opened for audio first stays on the plane.
+    e->gl = want_gl > 0;
+    const char *gb = getenv("MPV_ESPLUS_GLBUF");
+    // REFERENCE (the TV's own buffers, no copy) by default: right for anime
+    // (owner's tester, 07/12/2026); copy and scale are the fallbacks.
+    e->glbuf = gb && !strcmp(gb, "copy") ? FRAME_BUFFER_COPY :
+               gb && !strcmp(gb, "scale") ? FRAME_BUFFER_SCALE : FRAME_BUFFER_REFERENCE;
+    e->gl_w = gl_size_w;
+    e->gl_h = gl_size_h;
+    if (e->gl)
+        e->probe = 0;   // the video mode takes the decoded frames
     const char *bind = getenv("MPV_ESPLUS_BIND");
-    MP_INFO(e, "switches: serial %s, display bind %s, size check %s, frame probe %s\n",
+    MP_INFO(e, "switches: serial %s, display bind %s, size check %s, frame probe %s, "
+            "video %s\n",
             e->serial ? "on" : "off (original)",
             bind && !strcmp(bind, "main") ? "main thread" : "mpv thread (original)",
             env_on("MPV_ESPLUS_SIZECHECK") ? "on" : "off (original)",
             e->probe == 1 ? "frames + video plane" :
-            e->probe == 2 ? "frames, no video plane" : "off");
+            e->probe == 2 ? "frames, no video plane" : "off",
+            !e->gl ? "on the TV's video plane" :
+            e->glbuf == FRAME_BUFFER_COPY ? "drawn by mpv (TV copies)" :
+            e->glbuf == FRAME_BUFFER_REFERENCE ? "drawn by mpv (TV's own buffers)" :
+            "drawn by mpv (TV scales)");
 }
 
 static bool ensure_open(struct esplus *e)
@@ -690,6 +916,28 @@ static bool ensure_open(struct esplus *e)
         fn.destroy(e->h);
         e->h = NULL;
         return false;
+    }
+    if (e->gl) {
+        if (!fn.set_video_frame_buffer_type || !fn.set_media_packet_video_decoded_cb ||
+            !fn.decoded_buffer_destroy) {
+            MP_ERR(e, "mpv video: this esplusplayer cannot hand frames back\n");
+            e->gl = 0;
+        } else {
+            int r1 = fn.set_video_frame_buffer_type(e->h, e->glbuf);
+            int r3 = 0;
+            if (r1 && e->glbuf != FRAME_BUFFER_COPY) {
+                MP_WARN(e, "mpv video: buffer type %d refused (%d), copying\n", e->glbuf, r1);
+                e->glbuf = FRAME_BUFFER_COPY;
+                r1 = fn.set_video_frame_buffer_type(e->h, e->glbuf);
+            }
+            if (e->glbuf == FRAME_BUFFER_SCALE && fn.set_video_frame_buffer_scale_resolution)
+                r3 = fn.set_video_frame_buffer_scale_resolution(e->h, e->gl_w, e->gl_h);
+            int r2 = fn.set_media_packet_video_decoded_cb(e->h, on_frame_gl, e);
+            MP_INFO(e, "mpv video: frames come back (buffer type %d -> %d, scale %dx%d -> %d, "
+                    "callback -> %d); the video plane is not used\n",
+                    e->glbuf, r1, e->gl_w, e->gl_h, r3, r2);
+            return true;
+        }
     }
     if (e->probe) {
         if (!fn.set_video_frame_buffer_type || !fn.set_media_packet_video_decoded_cb ||
@@ -936,6 +1184,9 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     mp_mutex_lock(&lock);
     if (e->h && e->prepared)
         e->seek_pending = true;
+    atomic_store(&e->eos_seen, false);
+    if (e->gl)
+        gl_drop_queue(e, true);
     mp_mutex_unlock(&lock);
 }
 

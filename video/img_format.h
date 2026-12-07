@@ -318,6 +318,7 @@ enum mp_imgfmt {
     IMGFMT_VULKAN,          // VKImage
     IMGFMT_DRMPRIME,        // AVDRMFrameDescriptor
     IMGFMT_ESPLUS,
+    IMGFMT_ESPLUS_GL,       // decoded frame handed back by esplus (tbm surface)
 
     // Generic pass-through of AV_PIX_FMT_*. Used for formats which don't have
     // a corresponding IMGFMT_ value.

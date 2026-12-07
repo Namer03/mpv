@@ -496,22 +496,6 @@ struct esplus *esplus_get(struct mp_log *log)
             mp_mutex_init(&session->probe_lock);
         }
         e = session;
-        if (e->refs == 0 && !e->h) {
-            e->serial = env_on("MPV_ESPLUS_SERIAL");
-            const char *pr = getenv("MPV_ESPLUS_DECODED");
-            e->probe = pr ? atoi(pr) : 0;
-            if (e->probe < 0 || e->probe > 2)
-                e->probe = 0;
-            if (e->probe)
-                MP_INFO(e, "decoded-frame probe %d: %s\n", e->probe,
-                        e->probe == 1 ? "frames handed back, video plane bound"
-                                      : "frames handed back, no video plane");
-            const char *bind = getenv("MPV_ESPLUS_BIND");
-            MP_INFO(e, "switches: serial %s, display bind %s, size check %s\n",
-                    e->serial ? "on" : "off (original)",
-                    bind && !strcmp(bind, "main") ? "main thread" : "mpv thread (original)",
-                    env_on("MPV_ESPLUS_SIZECHECK") ? "on" : "off (original)");
-        }
         e->refs++;
     }
     mp_mutex_unlock(&lock);
@@ -658,6 +642,27 @@ static void bind_display(struct esplus *e)
         MP_ERR(e, "set_ecore_display failed (%d)\n", c.rc);
 }
 
+/* The switches are read for every new player (each video), not once per
+ * session: the session lives as long as mpv's renderer (the whole app run on
+ * Nuvio), so a Settings change made after the first video never reached it
+ * (S95C 07/12/2026: the frame probe stayed off). The player is not open here,
+ * so nothing that depends on them is running. */
+static void read_switches(struct esplus *e)
+{
+    e->serial = env_on("MPV_ESPLUS_SERIAL");
+    const char *pr = getenv("MPV_ESPLUS_DECODED");
+    e->probe = pr ? atoi(pr) : 0;
+    if (e->probe < 0 || e->probe > 2)
+        e->probe = 0;
+    const char *bind = getenv("MPV_ESPLUS_BIND");
+    MP_INFO(e, "switches: serial %s, display bind %s, size check %s, frame probe %s\n",
+            e->serial ? "on" : "off (original)",
+            bind && !strcmp(bind, "main") ? "main thread" : "mpv thread (original)",
+            env_on("MPV_ESPLUS_SIZECHECK") ? "on" : "off (original)",
+            e->probe == 1 ? "frames + video plane" :
+            e->probe == 2 ? "frames, no video plane" : "off");
+}
+
 static bool ensure_open(struct esplus *e)
 {
     if (e->h)
@@ -666,6 +671,7 @@ static bool ensure_open(struct esplus *e)
         MP_ERR(e, "no window to show video on\n");
         return false;
     }
+    read_switches(e);
     e->h = fn.create();
     if (!e->h) {
         MP_ERR(e, "create failed\n");

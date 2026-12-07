@@ -106,6 +106,10 @@ struct esplus {
     // One seek at a time: esplusplayer_seek -> ready_to_seek -> feed ->
     // seek_done. A second seek waits (bounded) for the first one's seek_done.
     atomic_bool seeking;
+    // The in-flight waits and the one-seek-at-a-time rule above run only with
+    // MPV_ESPLUS_SERIAL=1 (read when the first user takes the session).
+    // Default: KhooLy's original feed, proven on Tizen 6.
+    bool serial;
     int submitted[2];
     atomic_bool ready[2];
     atomic_int prepare_result;
@@ -120,6 +124,18 @@ static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
 static struct esplus *session;
 static bool expected[2];
 static int loaded;
+
+// Opt-in switches for the embedding app, read from the environment. Unset
+// means KhooLy's original behaviour (proven on Tizen 6):
+//   MPV_ESPLUS_SIZECHECK=1  refuse esplusplayer on a struct size mismatch
+//                           (read once, at the first load in the process)
+//   MPV_ESPLUS_SERIAL=1     wait for in-flight submits, one seek at a time
+//   MPV_ESPLUS_BIND=main    set_ecore_display through MPV_ESPLUS_RUNNER
+static bool env_on(const char *name)
+{
+    const char *v = getenv(name);
+    return v && (!strcmp(v, "1") || !strcmp(v, "yes"));
+}
 
 static bool load(struct mp_log *log)
 {
@@ -146,9 +162,11 @@ static bool load(struct mp_log *log)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
 #undef SYM
     // Struct layouts differ between esplusplayer versions. Where the library
-    // states its own sizes, refuse a mismatch rather than corrupt memory
-    // (retail Tizen 9 armv7: 48 / 36 / 24, as plyn measured). A library
-    // without these symbols (older firmware) is accepted and logged.
+    // states its own sizes, log them (retail Tizen 9 armv7: 48 / 36 / 24, as
+    // plyn measured); with MPV_ESPLUS_SIZECHECK=1 refuse a mismatch rather
+    // than corrupt memory. A library without these symbols (older firmware)
+    // is accepted and logged.
+    bool check = env_on("MPV_ESPLUS_SIZECHECK");
     static const struct { const char *sym; size_t ours; } sizes[] = {
         {"get_size_of_esplusplayer_es_packet", sizeof(es_packet)},
         {"get_size_of_esplusplayer_video_stream_info", sizeof(es_video_info)},
@@ -164,8 +182,12 @@ static bool load(struct mp_log *log)
         size_t theirs = get();
         mp_info(log, "esplus: %s = %zu, ours %zu\n", sizes[n].sym, theirs, sizes[n].ours);
         if (theirs != sizes[n].ours) {
-            mp_err(log, "esplus: struct layout mismatch, refusing esplusplayer\n");
-            return false;
+            if (check) {
+                mp_err(log, "esplus: struct layout mismatch, refusing esplusplayer\n");
+                return false;
+            }
+            mp_warn(log, "esplus: struct layout mismatch, continuing "
+                    "(MPV_ESPLUS_SIZECHECK off)\n");
         }
     }
     loaded = 1;
@@ -250,7 +272,7 @@ static void on_seek_done(void *ud)
 static void wait_idle(struct esplus *e, const char *why)
 {
     int64_t t0 = mp_time_ns(), end = t0 + MP_TIME_MS_TO_NS(1000);
-    if (!e->inflight)
+    if (!e->serial || !e->inflight)
         return;
     while (e->inflight && mp_time_ns() < end) {
         mp_mutex_unlock(&lock);
@@ -266,7 +288,7 @@ static void wait_idle(struct esplus *e, const char *why)
 static void wait_seek_done(struct esplus *e)
 {
     int64_t t0 = mp_time_ns(), end = t0 + MP_TIME_MS_TO_NS(1500);
-    if (!atomic_load(&e->seeking))
+    if (!e->serial || !atomic_load(&e->seeking))
         return;
     while (atomic_load(&e->seeking) && mp_time_ns() < end) {
         mp_mutex_unlock(&lock);
@@ -291,6 +313,14 @@ struct esplus *esplus_get(struct mp_log *log)
             mp_mutex_init(&session->roi_lock);
         }
         e = session;
+        if (e->refs == 0 && !e->h) {
+            e->serial = env_on("MPV_ESPLUS_SERIAL");
+            const char *bind = getenv("MPV_ESPLUS_BIND");
+            MP_INFO(e, "switches: serial %s, display bind %s, size check %s\n",
+                    e->serial ? "on" : "off (original)",
+                    bind && !strcmp(bind, "main") ? "main thread" : "mpv thread (original)",
+                    env_on("MPV_ESPLUS_SIZECHECK") ? "on" : "off (original)");
+        }
         e->refs++;
     }
     mp_mutex_unlock(&lock);
@@ -389,7 +419,8 @@ void esplus_expect(enum esplus_stream type, bool on)
  * in the environment before mpv_create:
  *   MPV_ESPLUS_RUNNER=<hex address of int run(void (*fn)(void *), void *arg, int timeout_ms)>
  * run() executes fn(arg) on the main thread and returns 0 when it ran, or
- * nonzero on timeout. MPV_ESPLUS_BIND=mpv keeps the call on mpv's thread. */
+ * nonzero on timeout. Only with MPV_ESPLUS_BIND=main; otherwise (the default,
+ * KhooLy's original) the call stays on mpv's thread. */
 struct bind_call {
     struct esplus *e;
     int rc;
@@ -410,7 +441,7 @@ static void bind_display(struct esplus *e)
     const char *mode = getenv("MPV_ESPLUS_BIND");
     const char *runner = getenv("MPV_ESPLUS_RUNNER");
     int (*run)(void (*)(void *), void *, int) = NULL;
-    if (runner && *runner && !(mode && !strcmp(mode, "mpv")))
+    if (runner && *runner && mode && !strcmp(mode, "main"))
         run = (int (*)(void (*)(void *), void *, int))(uintptr_t)strtoull(runner, NULL, 16);
     unsigned long me = (unsigned long)syscall(SYS_gettid);
     if (run) {
@@ -635,7 +666,9 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         goto done;
     void *h = e->h;
     int count = e->submitted[type]++;
-    e->inflight++;
+    bool serial = e->serial;
+    if (serial)
+        e->inflight++;
     mp_mutex_unlock(&lock);
 
     es_packet pkt = {
@@ -648,9 +681,11 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
-    mp_mutex_lock(&lock);
-    e->inflight--;
-    mp_mutex_unlock(&lock);
+    if (serial) {
+        mp_mutex_lock(&lock);
+        e->inflight--;
+        mp_mutex_unlock(&lock);
+    }
     if (count < 3 || took > MP_TIME_MS_TO_NS(100))
         MP_VERBOSE(e, "submit %s %d bytes pts %.3f -> %d in %.1f ms\n",
                    type ? "video" : "audio", len, pts, r, took / 1e6);

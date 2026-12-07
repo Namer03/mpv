@@ -90,7 +90,8 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF \
     -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_ICU=OFF
 
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.0.1
+# FFmpeg, libass and libplacebo as mpvNova (Laskco/mpvNova buildscripts/include/depinfo.sh).
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.1
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     (cd "$work/ffmpeg/build" &&
@@ -122,12 +123,31 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-fetch libass https://github.com/KhooLy/libass.git 8b52f5d3534be36367becd7fcd851e5836905748
-meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
-    -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
-    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false
+# libunibreak 8.0.1: mpvNova builds libass with it (line breaking).
+if [ ! -f "$work/unibreak/.done" ]; then
+    mkdir -p "$work/unibreak"
+    curl -fsSL https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz |
+        tar -xz -C "$work/unibreak" --strip-components=1
+    (cd "$work/unibreak" &&
+        CC="${cross}gcc" AR="${cross}ar" RANLIB="${cross}ranlib" CFLAGS="$arch_flags -O2" \
+        ./configure --host=arm-linux-gnueabi --prefix="$prefix" --libdir="$prefix/lib" \
+            --with-pic --enable-static --disable-shared &&
+        make -j"$jobs" install)
+    touch "$work/unibreak/.done"
+fi
 
-fetch libplacebo https://github.com/haasn/libplacebo.git 018a3bb0c9883b9967843f75ca00cf44705c8b1c
+# mpvNova-libass (Laskco) at mpvNova's pin, plus Nuvio's libass-nv API
+# (third_party/libass-nv-40dd004.patch: the .tpk's hybrid.patch moved to this
+# pin). Nothing in it changes output unless the app calls ass_nv_*: mpv calls
+# only ass_nv_set_split, and only with MPV_NV_ASS_SPLIT=1. Defines as mpvNova
+# (ASS_EVENT_THREADS) and the hybrid (mpvNova's armv7 NEON engine).
+fetch libass https://github.com/Laskco/mpvNova-libass.git 40dd004399ba28fa53caae85b605b7d8ff4ca2d4 libass-nv-40dd004.patch
+meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
+    -Dlibunibreak=enabled -Dasm=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
+    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
+    "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -DASS_EVENT_THREADS -DASS_NV_ARMV7_NOVA=1"
+
+fetch libplacebo https://github.com/haasn/libplacebo.git 40a885d63faf387477bddc62f2a147939eea9d3d
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \

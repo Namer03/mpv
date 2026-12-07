@@ -161,7 +161,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
     -Dlua=disabled -Djavascript=disabled -Dcplugins=disabled -Diconv=disabled \
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Dcdda=disabled -Dlibcurl=disabled \
-    -Dlibdovi=disabled -Drubberband=disabled -Duchardet=disabled -Dvapoursynth=disabled \
+    -Drubberband=disabled -Duchardet=disabled -Dvapoursynth=disabled \
     -Dzimg=disabled -Dzlib=disabled -Djpeg=disabled -Dsdl2-gamepad=disabled \
     -Dsdl2-audio=disabled -Dsdl2-video=disabled -Dalsa=disabled -Djack=disabled \
     -Dopenal=disabled -Dpipewire=disabled -Dpulse=disabled -Dsndio=disabled \

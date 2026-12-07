@@ -114,6 +114,12 @@ static void start(struct ao *ao)
     struct priv *p = ao->priv;
 
     p->playing = true;
+    // mpv calls start() only when not paused. ao_reset() (every seek) clears
+    // buffer.c's hw_paused without calling set_pause(false), so a seek made
+    // while paused (Nuvio pauses while scrubbing) left esplusplayer paused:
+    // the unpause after it came here, not to set_pause, and the picture
+    // stayed frozen until pause/play was pressed again (S95C 07/12/2026).
+    esplus_pause(p->esplus, false);
     esplus_play(p->esplus, true);
 }
 

@@ -570,7 +570,9 @@ static bool reinit_decoder(struct priv *p)
 #endif
 
 #if HAVE_TIZEN_ESPLUS
-    if (p->codec->type == STREAM_VIDEO && !list) {
+    // Not for a Dolby Vision enhancement layer (dependent_track): the TV
+    // decodes the base layer only.
+    if (p->codec->type == STREAM_VIDEO && !list && !p->header->dependent_track) {
         p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "esplus");

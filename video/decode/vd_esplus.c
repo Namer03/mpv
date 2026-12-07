@@ -240,7 +240,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         if (codec->codec && strcmp(codec->codec, codecs[n].codec) == 0)
             index = n;
     }
-    if (index < 0 || codec->dovi_layer == 2)
+    // A Dolby Vision enhancement layer never reaches here: f_decoder_wrapper
+    // offers esplus only to tracks that are not dependent_track (upstream's
+    // EL marker; KhooLy's fork used codec->dovi_layer == 2).
+    if (index < 0)
         return NULL;
 
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);

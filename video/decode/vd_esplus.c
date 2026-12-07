@@ -102,6 +102,10 @@ static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
     return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
 }
 
+static void release(void *arg)
+{
+}
+
 static void emit(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -117,7 +121,7 @@ static void emit(struct mp_filter *f)
     struct mp_image t = {0};
     mp_image_set_params(&t, &p->params);
     t.planes[3] = (void *)p->esplus;
-    struct mp_image *mpi = mp_image_new_custom_ref(&t, NULL, NULL);
+    struct mp_image *mpi = mp_image_new_custom_ref(&t, NULL, release);
     MP_HANDLE_OOM(mpi);
     mpi->pts = pts;
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));

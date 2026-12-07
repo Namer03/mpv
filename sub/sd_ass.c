@@ -442,8 +442,16 @@ static void enable_output(struct sd *sd, bool enable)
                 ass_nv_set_split(ctx->ass_renderer, 1, 0);
                 ass_nv_set_split(ctx->ass_renderer_b, 2, 1);
                 ctx->nv_split_off = false;
-                MP_INFO(sd, "libass split render: sharp pass 100%%, soft pass %d%%\n",
-                        100 / NV_SPLIT_K);
+#ifdef ASS_NV_API_OUTLINE_LOD
+                // Nuvio's own engine, fixed since its logs 5-6: outlines
+                // simplified to 1/8 px (rough fonts were rasterized from
+                // ~2000 sub-pixel points per glyph every animated frame).
+                // Optimized only: Full stays libass as mpvNova runs it.
+                ass_nv_set_outline_lod(ctx->ass_renderer, 8);
+                ass_nv_set_outline_lod(ctx->ass_renderer_b, 8);
+#endif
+                MP_INFO(sd, "libass split render: sharp pass 100%%, soft pass %d%%, "
+                        "outlines 1/8 px\n", 100 / NV_SPLIT_K);
             }
         }
 #endif
@@ -498,8 +506,14 @@ static void assobjects_init(struct sd *sd)
     enable_output(sd, true);
     ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
 #ifdef ASS_NV_SPLIT
-    if (ctx->ass_renderer_b)
-        ass_set_cache_limits(ctx->ass_renderer_b, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
+    if (ctx->ass_renderer_b) {
+        // Optimized: Nuvio's own engine's bitmap caches, 96 MB sharp + 64 MB
+        // soft, unless set by hand (libass's default is larger, per renderer:
+        // a busy sign scene took mpv from 500 to 620 MB on a 1.7 GB TV).
+        int mb = sd->opts->sub_bitmap_max_size;
+        ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, mb ? mb : 96);
+        ass_set_cache_limits(ctx->ass_renderer_b, sd->opts->sub_glyph_limit, mb ? mb : 64);
+    }
 #endif
 }
 

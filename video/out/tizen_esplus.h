@@ -58,3 +58,8 @@ void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
 bool esplus_started(struct esplus *e);
 double esplus_time(struct esplus *e);
+
+// Decoded-frame probe (MPV_ESPLUS_DECODED): a kept frame's tbm surface for
+// one GL import test on the render thread, then its result.
+void *esplus_probe_take(struct esplus *e);
+void esplus_probe_done(struct esplus *e, const char *result);

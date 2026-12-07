@@ -84,7 +84,22 @@ static struct {
     int (*set_prepare_async_done_cb)(void *, void (*)(bool, void *), void *);
     int (*set_ready_to_seek_cb)(void *, void (*)(int, uint64_t, void *), void *);
     int (*set_seek_done_cb)(void *, void (*)(void *), void *);
+    // Optional (decoded-frame probe, render time offset): NULL when missing.
+    int (*set_video_frame_buffer_type)(void *, int);
+    int (*set_media_packet_video_decoded_cb)(void *, void (*)(const void *, void *), void *);
+    int (*decoded_buffer_destroy)(void *, void *);
+    int (*get_render_time_offset)(void *, int, int64_t *);
 } fn;
+
+// libtbm, for the probe's surface checks (optional).
+static struct {
+    int (*is_valid)(void *);
+    uint32_t (*width)(void *);
+    uint32_t (*height)(void *);
+    uint32_t (*format)(void *);
+} tbm;
+
+enum { FRAME_BUFFER_REFERENCE = 2 };
 
 struct esplus {
     struct mp_log *log;
@@ -118,6 +133,18 @@ struct esplus {
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
     void *wakeup_ctx[2];
+    // Decoded-frame probe (MPV_ESPLUS_DECODED, test only): 0 off, 1 frames
+    // handed back with the video plane bound as usual, 2 frames handed back
+    // and no plane bound. One frame is kept for the GL import test that
+    // hwdec_esplus runs on the render thread (esplus_probe_take/_done).
+    int probe;
+    mp_mutex probe_lock;
+    atomic_int probe_n;
+    int probe_win_n;
+    int64_t probe_win_t;
+    uint64_t probe_last_pts;
+    void *probe_keep, *probe_keep_surf;
+    bool probe_kept, probe_tested, offset_logged;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -161,6 +188,19 @@ static bool load(struct mp_log *log)
     SYM(set_resource_conflicted_cb) SYM(set_ready_to_prepare_cb)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
 #undef SYM
+#define OPT(name) *(void **)&fn.name = dlsym(lib, "esplusplayer_" #name);
+    OPT(set_video_frame_buffer_type) OPT(set_media_packet_video_decoded_cb)
+    OPT(decoded_buffer_destroy) OPT(get_render_time_offset)
+#undef OPT
+    void *tl = dlopen("libtbm.so.1", RTLD_LAZY);
+    if (!tl)
+        tl = dlopen("libtbm.so", RTLD_LAZY);
+    if (tl) {
+        *(void **)&tbm.is_valid = dlsym(tl, "tbm_surface_internal_is_valid");
+        *(void **)&tbm.width = dlsym(tl, "tbm_surface_get_width");
+        *(void **)&tbm.height = dlsym(tl, "tbm_surface_get_height");
+        *(void **)&tbm.format = dlsym(tl, "tbm_surface_get_format");
+    }
     // Struct layouts differ between esplusplayer versions. Where the library
     // states its own sizes, log them (retail Tizen 9 armv7: 48 / 36 / 24, as
     // plyn measured); with MPV_ESPLUS_SIZECHECK=1 refuse a mismatch rather
@@ -268,6 +308,148 @@ static void on_seek_done(void *ud)
     wake(ud, -1);
 }
 
+/* Decoded-frame probe. The packet layout is not in our headers; Tizen's
+ * esplusplayer_decoded_video_packet is (24 bytes, from libesplusplayer.so)
+ *   { uint64_t pts; uint64_t duration; void *surface_data; void *private_data; }
+ * so the first packets are logged raw, and the tbm surface is found by asking
+ * libtbm which word is a valid surface (tbm_surface_internal_is_valid looks
+ * the pointer up in its own list, it does not dereference it). */
+static void *probe_surface(const uint32_t *w, int *at)
+{
+    *at = -1;
+    if (!tbm.is_valid) {
+        *at = 4;
+        return (void *)(uintptr_t)w[4];
+    }
+    static const int order[] = {4, 5, 0, 1, 2, 3};
+    for (int n = 0; n < MP_ARRAY_SIZE(order); n++) {
+        void *p = (void *)(uintptr_t)w[order[n]];
+        if (p && tbm.is_valid(p)) {
+            *at = order[n];
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void on_decoded(const void *pkt, void *ud)
+{
+    struct esplus *e = ud;
+    void *h = e->h;
+    uint32_t w[6];   // the packet is 24 bytes (checked in libesplusplayer.so)
+    memcpy(w, pkt, sizeof(w));
+    int at;
+    void *surf = probe_surface(w, &at);
+    uint64_t pts = w[0] | ((uint64_t)w[1] << 32);
+    int n = atomic_fetch_add(&e->probe_n, 1);
+    if (n < 5) {
+        MP_INFO(e, "probe: frame %d words %08x %08x %08x %08x %08x %08x "
+                "(thread %lu)\n", n, w[0], w[1], w[2], w[3], w[4], w[5],
+                (unsigned long)syscall(SYS_gettid));
+        if (surf && tbm.width && tbm.height && tbm.format) {
+            uint32_t f = tbm.format(surf);
+            MP_INFO(e, "probe: tbm surface %p (word %d) %ux%u format %c%c%c%c, "
+                    "pts %.3f s if the layout is right\n", surf, at,
+                    tbm.width(surf), tbm.height(surf),
+                    (char)(f & 0xff), (char)((f >> 8) & 0xff),
+                    (char)((f >> 16) & 0xff), (char)(f >> 24), pts / 1e3);
+        } else {
+            MP_INFO(e, "probe: no valid tbm surface in the packet%s\n",
+                    tbm.is_valid ? "" : " (libtbm check missing, word 4 assumed)");
+        }
+    }
+    bool keep = false;
+    mp_mutex_lock(&e->probe_lock);
+    e->probe_last_pts = pts;
+    if (surf && n >= 30 && !e->probe_kept && !e->probe_tested) {
+        e->probe_keep = (void *)pkt;
+        e->probe_keep_surf = surf;
+        e->probe_kept = keep = true;
+    }
+    mp_mutex_unlock(&e->probe_lock);
+    if (!keep && h && fn.decoded_buffer_destroy)
+        fn.decoded_buffer_destroy(h, (void *)pkt);
+}
+
+// Called with `lock` held, from mpv's threads (never the callback thread).
+static void probe_report(struct esplus *e)
+{
+    if (!e->h || !e->started)
+        return;
+    int64_t now = mp_time_ns();
+    if (!e->offset_logged && fn.get_render_time_offset) {
+        int64_t v = 0, a = 0;
+        int rv = fn.get_render_time_offset(e->h, ESPLUS_VIDEO, &v);
+        int ra = fn.get_render_time_offset(e->h, ESPLUS_AUDIO, &a);
+        MP_INFO(e, "render time offset: video %lld (%d), audio %lld (%d)\n",
+                (long long)v, rv, (long long)a, ra);
+        e->offset_logged = true;
+    }
+    if (!e->probe)
+        return;
+    if (!e->probe_win_t) {
+        e->probe_win_t = now;
+        e->probe_win_n = atomic_load(&e->probe_n);
+        return;
+    }
+    if (now - e->probe_win_t < MP_TIME_S_TO_NS(5))
+        return;
+    int n = atomic_load(&e->probe_n);
+    double secs = (now - e->probe_win_t) / 1e9;
+    uint64_t ms = 0, last;
+    fn.get_playing_time(e->h, &ms);
+    mp_mutex_lock(&e->probe_lock);
+    last = e->probe_last_pts;
+    mp_mutex_unlock(&e->probe_lock);
+    int64_t v = 0;
+    if (fn.get_render_time_offset)
+        fn.get_render_time_offset(e->h, ESPLUS_VIDEO, &v);
+    MP_INFO(e, "probe: %d frames handed back in %.1f s (%.2f fps, %d in all); "
+            "last frame pts %.3f, playing time %.3f (frame ahead by %lld ms); "
+            "video render offset %lld\n", n - e->probe_win_n, secs,
+            (n - e->probe_win_n) / secs, n, last / 1e3, ms / 1e3,
+            (long long)last - (long long)ms, (long long)v);
+    e->probe_win_t = now;
+    e->probe_win_n = n;
+}
+
+void *esplus_probe_take(struct esplus *e)
+{
+    void *surf = NULL;
+    if (!e || !e->probe)
+        return NULL;
+    mp_mutex_lock(&e->probe_lock);
+    if (e->probe_kept && !e->probe_tested)
+        surf = e->probe_keep_surf;
+    mp_mutex_unlock(&e->probe_lock);
+    return surf;
+}
+
+static void probe_release(struct esplus *e)
+{
+    void *pkt = NULL;
+    mp_mutex_lock(&e->probe_lock);
+    if (e->probe_kept) {
+        pkt = e->probe_keep;
+        e->probe_kept = false;
+        e->probe_keep = e->probe_keep_surf = NULL;
+    }
+    mp_mutex_unlock(&e->probe_lock);
+    if (pkt && e->h && fn.decoded_buffer_destroy)
+        fn.decoded_buffer_destroy(e->h, pkt);
+}
+
+void esplus_probe_done(struct esplus *e, const char *result)
+{
+    if (!e)
+        return;
+    MP_INFO(e, "probe: GL import of one decoded frame: %s\n", result);
+    mp_mutex_lock(&e->probe_lock);
+    e->probe_tested = true;
+    mp_mutex_unlock(&e->probe_lock);
+    probe_release(e);
+}
+
 // Called with `lock` held; drops it while waiting. Returns with it held.
 static void wait_idle(struct esplus *e, const char *why)
 {
@@ -311,10 +493,19 @@ struct esplus *esplus_get(struct mp_log *log)
             session->log = mp_log_new(session, log, "esplus");
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
+            mp_mutex_init(&session->probe_lock);
         }
         e = session;
         if (e->refs == 0 && !e->h) {
             e->serial = env_on("MPV_ESPLUS_SERIAL");
+            const char *pr = getenv("MPV_ESPLUS_DECODED");
+            e->probe = pr ? atoi(pr) : 0;
+            if (e->probe < 0 || e->probe > 2)
+                e->probe = 0;
+            if (e->probe)
+                MP_INFO(e, "decoded-frame probe %d: %s\n", e->probe,
+                        e->probe == 1 ? "frames handed back, video plane bound"
+                                      : "frames handed back, no video plane");
             const char *bind = getenv("MPV_ESPLUS_BIND");
             MP_INFO(e, "switches: serial %s, display bind %s, size check %s\n",
                     e->serial ? "on" : "off (original)",
@@ -338,11 +529,18 @@ static void teardown(struct esplus *e)
         return;
     MP_VERBOSE(e, "teardown: stop/close/destroy (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->seeking, false);
+    probe_release(e);
     fn.stop(e->h);
     fn.close(e->h);
     fn.destroy(e->h);
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
+    e->offset_logged = false;
+    e->probe_win_t = 0;
+    mp_mutex_lock(&e->probe_lock);
+    e->probe_tested = false;
+    mp_mutex_unlock(&e->probe_lock);
+    atomic_store(&e->probe_n, 0);
     e->configured[0] = e->configured[1] = false;
     atomic_store(&e->ready[0], false);
     atomic_store(&e->ready[1], false);
@@ -366,6 +564,7 @@ void esplus_put(struct esplus *e)
         teardown(e);
         mp_mutex_destroy(&e->cb_lock);
         mp_mutex_destroy(&e->roi_lock);
+        mp_mutex_destroy(&e->probe_lock);
         talloc_free(e);
         session = NULL;
     }
@@ -485,6 +684,23 @@ static bool ensure_open(struct esplus *e)
         fn.destroy(e->h);
         e->h = NULL;
         return false;
+    }
+    if (e->probe) {
+        if (!fn.set_video_frame_buffer_type || !fn.set_media_packet_video_decoded_cb ||
+            !fn.decoded_buffer_destroy) {
+            MP_WARN(e, "probe: this esplusplayer has no decoded-frame calls\n");
+            e->probe = 0;
+        } else {
+            int r1 = fn.set_video_frame_buffer_type(e->h, FRAME_BUFFER_REFERENCE);
+            int r2 = fn.set_media_packet_video_decoded_cb(e->h, on_decoded, e);
+            MP_INFO(e, "probe: set_video_frame_buffer_type(REFERENCE) -> %d, "
+                    "set_media_packet_video_decoded_cb -> %d; libtbm checks %s\n",
+                    r1, r2, tbm.is_valid ? "found" : "missing");
+        }
+    }
+    if (e->probe == 2) {
+        MP_INFO(e, "probe: video plane not bound (picture stays black)\n");
+        return true;
     }
     bind_display(e);
     if (fn.set_display_mode(e->h, MODE_DST_ROI))
@@ -625,6 +841,7 @@ void esplus_poll(struct esplus *e)
 {
     mp_mutex_lock(&lock);
     advance(e);
+    probe_report(e);
     mp_mutex_unlock(&lock);
 }
 
@@ -750,6 +967,7 @@ double esplus_time(struct esplus *e)
     uint64_t ms;
     if (e->h && e->started && !fn.get_playing_time(e->h, &ms))
         t = ms / 1e3;
+    probe_report(e);
     mp_mutex_unlock(&lock);
     return t;
 }

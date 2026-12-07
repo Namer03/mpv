@@ -365,6 +365,16 @@ int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
     int res = CONTROL_UNKNOWN;
     if (p->is_group) {
         mp_assert(p->num_children);
+        if (cmd == VDCTRL_CHECK_OUTPUT_STALLED) {
+            bool any_stalled = false;
+            for (int i = 0; i < p->num_children; i++) {
+                bool child_stalled = false;
+                res = mp_decoder_wrapper_control(p->children[i], cmd, &child_stalled);
+                any_stalled |= child_stalled;
+            }
+            *(bool *)arg = any_stalled;
+            return res;
+        }
         for (int i = 0; i < p->num_children; i++) {
             // Forward control to all children, but get the result from the last
             // one. Currently it is used only for same decoders, so we care only
@@ -1491,6 +1501,8 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
     if (!mp_pin_in_needs_data(f->ppins[1]))
         return;
 
+    state->output_stalled = false;
+
     struct mp_frame frame = {0};
     int ret_recv = receive(f, &frame);
     if (frame.type) {
@@ -1501,7 +1513,15 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
             mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
         state->eof_returned = true;
         state->packets_sent = false;
+        state->eof_sent = false;
     } else if (ret_recv == AVERROR(EAGAIN)) {
+        if (state->eof_sent) {
+            // Draining decoder yielded without producing a frame (e.g.
+            // MediaCodec waiting for retained output surfaces to be released).
+            state->output_stalled = true;
+            mp_filter_wakeup(f);
+            return;
+        }
         // Need to feed a packet.
         frame = mp_pin_out_read(f->ppins[0]);
         struct demux_packet *pkt = NULL;
@@ -1522,13 +1542,18 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
         }
         int ret_send = send(f, pkt);
         if (ret_send == AVERROR(EAGAIN)) {
-            // Should never happen, but can happen with broken decoders.
-            MP_WARN(f, "could not consume packet\n");
+            // Can happen if a hardware decoder (e.g. MediaCodec during port
+            // reconfiguration) needs retained output surfaces released before
+            // it can accept more input or produce the next frame.
+            MP_VERBOSE(f, "decoder stalled, draining queued output frames\n");
+            state->output_stalled = true;
             mp_pin_out_unread(f->ppins[0], frame);
             mp_filter_wakeup(f);
             return;
         }
         state->packets_sent = true;
+        if (!pkt)
+            state->eof_sent = true;
         demux_packet_pool_push(f->packet_pool, pkt);
         mp_filter_internal_mark_progress(f);
     } else {

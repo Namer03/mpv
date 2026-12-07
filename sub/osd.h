@@ -93,6 +93,10 @@ struct sub_bitmaps {
 
     int change_id;  // Incremented on each change (0 is never used)
 
+    // Process-unique identity of packed pixel contents and layout, independent
+    // of part colors/positions. Zero means the producer does not track it.
+    uint64_t packed_id;
+
     bool video_color_space; // True if the bitmap is in video color space
 };
 

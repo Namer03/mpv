@@ -54,6 +54,7 @@
 
 #include "demux.h"
 #include "dovi_split.h"
+#include "video/decode/vd_lavc.h"
 #include "stheader.h"
 #include "options/m_config.h"
 #include "options/m_option.h"
@@ -1383,6 +1384,12 @@ static void handle_layered_video_group(demuxer_t *demuxer, AVStreamGroup *stg)
     struct sh_stream *bl_sh = priv->streams[bl_st->index]->sh;
     if (!el_sh || !bl_sh)
         return;
+
+    el_sh->dependent_track = true;
+    if (!mp_vd_lavc_dovi_fel_enabled(demuxer->global)) {
+        MP_VERBOSE(demuxer, "Dolby Vision FEL decoding disabled; not pairing EL track.\n");
+        return;
+    }
 
     // Group storage is attached to the BL so its lifetime tracks the demuxer.
     struct sh_stream_group *group = talloc_zero(bl_sh, struct sh_stream_group);

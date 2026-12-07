@@ -31,6 +31,7 @@
 #include "demux/stheader.h"
 #include "dovi_split.h"
 #include "mpv_talloc.h"
+#include "video/decode/vd_lavc.h"
 
 struct mp_dovi_split {
     struct mp_log *log;
@@ -54,6 +55,11 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
     if (!bl || bl->type != STREAM_VIDEO || !bl->codec ||
         !bl->codec->codec || strcmp(bl->codec->codec, "hevc") != 0)
         return NULL;
+
+    if (!mp_vd_lavc_dovi_fel_enabled(demuxer->global)) {
+        MP_VERBOSE(demuxer, "Dolby Vision FEL decoding disabled; not creating EL stream.\n");
+        return NULL;
+    }
 
     const AVBitStreamFilter *def = av_bsf_get_by_name("dovi_split");
     if (!def) {

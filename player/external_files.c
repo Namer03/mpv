@@ -31,6 +31,7 @@
 #include "options/path.h"
 #include "player/core.h"
 #include "external_files.h"
+#include "stream/stream.h"
 
 static int test_ext(MPOpts *opts, bstr ext)
 {
@@ -68,6 +69,28 @@ static int compare_priority(const void *a, const void *b)
     return mp_natural_sort_cmp(s1->fname, s2->fname);
 }
 
+static const char *external_file_basename(void *ctx, const char *fname)
+{
+    int scheme_len = !strncasecmp(fname, "https://", 8) ? 8 :
+                     !strncasecmp(fname, "http://", 7) ? 7 : 0;
+    if (!scheme_len)
+        return mp_basename(fname);
+
+    // Decode only the matching name, never the transport URL or signed query.
+    char *url = talloc_strndup(ctx, fname, strcspn(fname, "?#"));
+    const char *path = strchr(url + scheme_len, '/');
+    if (!path)
+        return "";
+    const char *name = mp_basename(path);
+    // These escapes cannot describe a local basename safely.
+    for (const char *p = name; (p = strchr(p, '%')); p++) {
+        if (!strncasecmp(p, "%00", 3) || !strncasecmp(p, "%2f", 3) ||
+            !strncasecmp(p, "%5c", 3))
+            return name;
+    }
+    return mp_url_unescape(ctx, name);
+}
+
 static void append_dir_external_files(struct mpv_global *global, struct MPOpts *opts,
                                       struct subfn **slist, int *nsub,
                                       struct bstr path, const char *fname,
@@ -76,7 +99,7 @@ static void append_dir_external_files(struct mpv_global *global, struct MPOpts *
     void *tmpmem = talloc_new(NULL);
     struct mp_log *log = mp_log_new(tmpmem, global->log, "find_files");
 
-    struct bstr f_fbname = bstr0(mp_basename(fname));
+    struct bstr f_fbname = bstr0(external_file_basename(tmpmem, fname));
     struct bstr f_fname = mp_iconv_to_utf8(log, f_fbname,
                                            "UTF-8-MAC", MP_NO_LATIN1_FALLBACK);
     struct bstr f_fname_noext = bstrdup(tmpmem, mp_strip_ext(f_fname));
@@ -133,14 +156,14 @@ static void append_dir_external_files(struct mpv_global *global, struct MPOpts *
         // higher prio -> auto-selection may prefer it (0 = not loaded)
         int prio = 0;
 
-        if (bstrcasecmp(tmp_fname_trim, f_fname_trim) == 0)
+        if (f_fname_trim.len && bstrcasecmp(tmp_fname_trim, f_fname_trim) == 0)
             prio |= 32; // exact movie name match
 
         bstr lang = {0};
         int start = 0;
         enum track_flags flags = 0;
         lang = mp_guess_lang_from_filename(dename, &start, &flags);
-        if (bstr_case_startswith(tmp_fname_trim, f_fname_trim)) {
+        if (f_fname_trim.len && bstr_case_startswith(tmp_fname_trim, f_fname_trim)) {
             if (lang.len && start == f_fname_trim.len)
                 prio |= 16; // exact movie name + followed by lang
 
@@ -156,7 +179,7 @@ static void append_dir_external_files(struct mpv_global *global, struct MPOpts *
             }
         }
 
-        if (bstr_find(tmp_fname_trim, f_fname_trim) >= 0 && fuzz >= 1)
+        if (f_fname_trim.len && bstr_find(tmp_fname_trim, f_fname_trim) >= 0 && fuzz >= 1)
             prio |= 2; // contains the movie name
 
         if (type == STREAM_VIDEO && prio == 0)

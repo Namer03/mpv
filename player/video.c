@@ -513,6 +513,19 @@ static bool have_new_frame(struct MPContext *mpctx, bool eof)
     return mpctx->num_next_frames >= get_req_frames(mpctx, eof);
 }
 
+static bool check_for_output_stalled(struct MPContext *mpctx)
+{
+    struct vo_chain *vo_c = mpctx->vo_chain;
+
+    if (!vo_c || !vo_c->track || !vo_c->track->dec)
+        return false;
+
+    bool stalled = false;
+    mp_decoder_wrapper_control(vo_c->track->dec,
+                               VDCTRL_CHECK_OUTPUT_STALLED, &stalled);
+    return stalled;
+}
+
 // Fill mpctx->next_frames[] with a newly filtered or decoded image.
 // logical_eof: is set to true if there is EOF after currently queued frames
 // returns VD_* code
@@ -545,7 +558,8 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
     if (vo_c->is_sparse)
         hrseek = false;
 
-    if (have_new_frame(mpctx, false))
+    bool output_stalled = check_for_output_stalled(mpctx);
+    if (have_new_frame(mpctx, output_stalled))
         return VD_NEW_FRAME;
 
     // Get a new frame if we need one.
@@ -602,6 +616,13 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
     if (!hrseek)
         mp_image_unrefp(&mpctx->saved_frame);
 
+    output_stalled = check_for_output_stalled(mpctx);
+    if (output_stalled && hrseek && mpctx->saved_frame &&
+        mpctx->saved_frame->imgfmt == IMGFMT_MEDIACODEC)
+    {
+        mp_image_unrefp(&mpctx->saved_frame);
+    }
+
     if (r == VD_EOF) {
         // If hr-seek went past EOF, use the last frame.
         if (mpctx->saved_frame)
@@ -610,7 +631,7 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
         *logical_eof = true;
     }
 
-    return have_new_frame(mpctx, r <= 0) ? VD_NEW_FRAME : r;
+    return have_new_frame(mpctx, r <= 0 || output_stalled) ? VD_NEW_FRAME : r;
 }
 
 static bool check_for_hwdec_fallback(struct MPContext *mpctx)

@@ -57,6 +57,7 @@ struct osd_entry {
     struct pl_overlay_part *parts;
     int num_parts;
     int change_id;
+    uint64_t packed_id;
 };
 
 struct overlay_state {
@@ -346,6 +347,7 @@ static bool upload_overlay_tex(struct mppl_video *p, struct osd_entry *entry,
         tex->params.h < item->packed_h || tex->params.format != tex_fmt)
     {
         entry->change_id = 0;
+        entry->packed_id = 0;
         bool ok = pl_tex_recreate(p->gpu, &entry->tex, &(struct pl_tex_params) {
             .format = tex_fmt,
             .w = MPMAX(item->packed_w, tex ? tex->params.w : 0),
@@ -358,7 +360,8 @@ static bool upload_overlay_tex(struct mppl_video *p, struct osd_entry *entry,
             return false;
         }
     }
-    if (entry->change_id == item->change_id)
+    if (item->packed_id ? entry->packed_id == item->packed_id
+                        : !entry->packed_id && entry->change_id == item->change_id)
         return true;
     struct pl_tex_transfer_params upload_params = {
         .tex        = entry->tex,
@@ -375,9 +378,12 @@ static bool upload_overlay_tex(struct mppl_video *p, struct osd_entry *entry,
         MP_ERR(p, "Failed uploading OSD texture!\n");
         talloc_free(upload_params.priv);
         entry->change_id = 0;
+        entry->packed_id = 0;
         return false;
     }
     entry->change_id = item->change_id;
+    entry->packed_id = item->packed_id;
+    MP_TRACE(p, "OSD atlas uploaded: %dx%d\n", item->packed_w, item->packed_h);
     return true;
 }
 

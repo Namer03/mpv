@@ -81,6 +81,7 @@ enum dec_ctrl {
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
+    VDCTRL_CHECK_OUTPUT_STALLED,
 };
 
 int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
@@ -119,6 +120,8 @@ extern const struct mp_decoder_fns ad_dsd;
 struct lavc_state {
     bool eof_returned;
     bool packets_sent;
+    bool eof_sent;
+    bool output_stalled;
 };
 void lavc_process(struct mp_filter *f, struct lavc_state *state,
                   int (*send)(struct mp_filter *f, struct demux_packet *pkt),

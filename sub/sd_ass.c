@@ -146,7 +146,20 @@ struct sd_ass_priv {
     struct sub_bitmaps *hold;
     bool hold_valid;
     double hold_pts;
+#ifdef ASS_NV_SPLIT
+    // Nuvio "Optimized" subtitles (MPV_NV_ASS_SPLIT=1, Tizen app): the sharp
+    // pass on ass_renderer at the OSD size, the soft pass (blurred borders,
+    // glows, drawings) on ass_renderer_b at half size, drawn 2x. Unset: one
+    // renderer, as stock.
+    struct ass_renderer *ass_renderer_b;
+    bool nv_split;
+    bool nv_split_off; // BGRA output asked: back to one pass on ass_renderer
+#endif
 };
+
+#ifdef ASS_NV_SPLIT
+#define NV_SPLIT_K 2
+#endif
 
 struct seen_packet {
     int64_t sig;
@@ -408,12 +421,32 @@ static void enable_output(struct sd *sd, bool enable)
         workers_stop(sd);
         ass_renderer_done(ctx->ass_renderer);
         ctx->ass_renderer = NULL;
+#ifdef ASS_NV_SPLIT
+        if (ctx->ass_renderer_b) {
+            ass_renderer_done(ctx->ass_renderer_b);
+            ctx->ass_renderer_b = NULL;
+        }
+#endif
     } else {
         ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
         set_frame_threads(ctx->ass_renderer, sd, true);
 
         mp_ass_configure_fonts(ctx->ass_renderer, sd->opts->sub_style,
                                sd->global, sd->log);
+#ifdef ASS_NV_SPLIT
+        if (ctx->nv_split) {
+            ctx->ass_renderer_b = ass_renderer_init(ctx->ass_library);
+            if (ctx->ass_renderer_b) {
+                mp_ass_configure_fonts(ctx->ass_renderer_b, sd->opts->sub_style,
+                                       sd->global, sd->log);
+                ass_nv_set_split(ctx->ass_renderer, 1, 0);
+                ass_nv_set_split(ctx->ass_renderer_b, 2, 1);
+                ctx->nv_split_off = false;
+                MP_INFO(sd, "libass split render: sharp pass 100%%, soft pass %d%%\n",
+                        100 / NV_SPLIT_K);
+            }
+        }
+#endif
     }
 }
 
@@ -458,8 +491,16 @@ static void assobjects_init(struct sd *sd)
     ass_configure_prune(ctx->ass_track, sd->opts->ass_prune_delay * 1000.0);
 #endif
 
+#ifdef ASS_NV_SPLIT
+    const char *split = getenv("MPV_NV_ASS_SPLIT");
+    ctx->nv_split = split && !strcmp(split, "1");
+#endif
     enable_output(sd, true);
     ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
+#ifdef ASS_NV_SPLIT
+    if (ctx->ass_renderer_b)
+        ass_set_cache_limits(ctx->ass_renderer_b, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
+#endif
 }
 
 static void assobjects_destroy(struct sd *sd)
@@ -802,16 +843,25 @@ static float get_libass_scale_height(struct mp_osd_res *dim, bool use_margins)
         return MPMIN(dim->h, dim->w / vidw * vidh);
 }
 
+// k: frame size of `priv` relative to `dim` (1, or 1/NV_SPLIT_K for the Nuvio
+// soft pass). Only the main renderer changes the track itself.
 static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
-                          bool converted, ASS_Track *track, ASS_Renderer *priv)
+                          bool converted, ASS_Track *track, ASS_Renderer *priv,
+                          double k)
 {
     struct mp_subtitle_opts *opts = sd->opts;
     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
     struct sd_ass_priv *ctx = sd->priv;
     bool main = priv == ctx->ass_renderer;
 
-    ass_set_frame_size(priv, dim->w, dim->h);
-    ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
+    if (k == 1) {
+        ass_set_frame_size(priv, dim->w, dim->h);
+        ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
+    } else {
+        ass_set_frame_size(priv, lrint(dim->w * k), lrint(dim->h * k));
+        ass_set_margins(priv, lrint(dim->mt * k), lrint(dim->mb * k),
+                        lrint(dim->ml * k), lrint(dim->mr * k));
+    }
 
     bool set_use_margins = false;
     float set_sub_pos = 0.0f;
@@ -883,7 +933,7 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     }
     ass_set_font_scale(priv, set_font_scale);
     ass_set_hinting(priv, set_hinting);
-    ass_set_line_spacing(priv, set_line_spacing);
+    ass_set_line_spacing(priv, set_line_spacing * k);
 #if LIBASS_VERSION >= 0x01600010
     if (main && converted) {
         ass_track_set_feature(track, ASS_FEATURE_WRAP_UNICODE, 1);
@@ -1044,7 +1094,7 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
         w->cfg.render_scale != cfg->render_scale)
     {
         struct mp_osd_res dim = scale_dim(cfg->dim, cfg->render_scale);
-        configure_ass(sd, &dim, cfg->converted, track, w->renderer);
+        configure_ass(sd, &dim, cfg->converted, track, w->renderer, 1);
     }
     ass_set_pixel_aspect(w->renderer, cfg->scale);
     ass_set_storage_size(w->renderer, cfg->storage_w, cfg->storage_h);
@@ -1390,6 +1440,18 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         if (isnormal(par))
             scale *= par;
     }
+    bool nv_split = false;
+#ifdef ASS_NV_SPLIT
+    ASS_Renderer *renderer_b = ctx->nv_split_off ? NULL : ctx->ass_renderer_b;
+    if (renderer_b && format == SUBBITMAP_BGRA) {
+        // The split needs scaled parts, which only the libass format has.
+        ass_nv_set_split(renderer, 0, 0);
+        ctx->nv_split_off = true;
+        renderer_b = NULL;
+        MP_INFO(sd, "libass split render off: BGRA subtitle output\n");
+    }
+    nv_split = renderer_b && !no_ass;
+#endif
     if (sd->opts->ass_adaptive_scale && !no_ass)
         adapt_render_scale(sd);
     else
@@ -1400,7 +1462,12 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     {
         struct mp_osd_res sdim = scale_dim(dim, rs);
         async_pause(sd);
-        configure_ass(sd, &sdim, converted, track, renderer);
+        configure_ass(sd, &sdim, converted, track, renderer, 1);
+#ifdef ASS_NV_SPLIT
+        if (renderer_b)
+            configure_ass(sd, &sdim, converted, track, renderer_b,
+                          1.0 / NV_SPLIT_K);
+#endif
         async_resume(sd);
         ctx->ass_configured = true;
         ctx->applied_scale = rs;
@@ -1414,8 +1481,16 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         storage_h = ctx->video_params.h;
     }
     ass_set_storage_size(renderer, storage_w, storage_h);
+#ifdef ASS_NV_SPLIT
+    if (renderer_b) {
+        ass_set_pixel_aspect(renderer_b, scale);
+        ass_set_storage_size(renderer_b, storage_w, storage_h);
+    }
+#endif
 
-    bool async_ok = !no_ass && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
+    // The Nuvio split (two renderers per frame) runs on this thread only:
+    // render-ahead workers have one renderer each and no soft pass.
+    bool async_ok = !nv_split && !no_ass && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
                      !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
     if (async_ok && !ctx->num_workers)
@@ -1445,6 +1520,14 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     int changed;
     int64_t t0 = mp_time_ns();
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
+#ifdef ASS_NV_SPLIT
+    if (renderer_b) {
+        int changed_b;
+        ASS_Image *imgs_b = ass_render_frame(renderer_b, track, ts, &changed_b);
+        mp_sub_packer_pack_ass_split(ctx->packer, imgs, imgs_b, NV_SPLIT_K,
+                                     changed || changed_b, !converted, res);
+    } else
+#endif
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
     double took = (mp_time_ns() - t0) / 1e9;
     ctx->sync_ema = ctx->sync_ema > 0 ? ctx->sync_ema * 0.9 + took * 0.1 : took;

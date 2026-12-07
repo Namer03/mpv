@@ -327,6 +327,84 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
     p->cached_subs_valid = true;
 }
 
+#ifdef ASS_NV_SPLIT
+struct nv_split_ref {
+    unsigned long long key;
+    int idx;
+};
+
+static int nv_split_cmp(const void *pa, const void *pb)
+{
+    const struct nv_split_ref *a = pa, *b = pb;
+    if (a->key != b->key)
+        return a->key < b->key ? -1 : 1;
+    return a->idx - b->idx; // stable: keep libass's order within a key
+}
+
+void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
+                                  ASS_Image *soft, int k, bool changed,
+                                  bool video_color_space, struct sub_bitmaps *out)
+{
+    if (p->cached_subs_valid && !changed &&
+        p->cached_subs.format == SUBBITMAP_LIBASS)
+    {
+        *out = p->cached_subs;
+        return;
+    }
+
+    *out = (struct sub_bitmaps){.change_id = 1};
+    p->cached_subs_valid = false;
+
+    int count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (ASS_Image *img = pass ? soft : sharp; img; img = img->next)
+            count += img->w && img->h;
+    }
+
+    struct sub_bitmaps res = {
+        .change_id = changed,
+        .format = SUBBITMAP_LIBASS,
+        .video_color_space = video_color_space,
+    };
+    struct nv_split_ref *refs = talloc_array(NULL, struct nv_split_ref, MPMAX(count, 1));
+    struct sub_bitmap *tmp = talloc_array(refs, struct sub_bitmap, MPMAX(count, 1));
+    int n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int s = pass ? k : 1;
+        for (ASS_Image *img = pass ? soft : sharp; img; img = img->next) {
+            if (!img->w || !img->h)
+                continue;
+            tmp[n] = (struct sub_bitmap){
+                .bitmap = img->bitmap,
+                .stride = img->stride,
+                .libass.color = img->color,
+                .w = img->w, .h = img->h,
+                .dw = img->w * s, .dh = img->h * s,
+                .x = img->dst_x * s, .y = img->dst_y * s,
+            };
+            refs[n] = (struct nv_split_ref){ass_nv_image_key(img), n};
+            n++;
+        }
+    }
+    qsort(refs, n, sizeof(refs[0]), nv_split_cmp);
+
+    MP_TARRAY_GROW(p, p->cached_parts, n);
+    for (int i = 0; i < n; i++)
+        p->cached_parts[i] = tmp[refs[i].idx];
+    res.parts = p->cached_parts;
+    res.num_parts = n;
+    talloc_free(refs);
+
+    if (!pack_libass(p, &res))
+        return;
+
+    *out = res;
+    p->cached_subs = res;
+    p->cached_subs.change_id = 0;
+    p->cached_subs_valid = true;
+}
+#endif
+
 #if HAVE_SUBRANDR
 // Pack the images in `res` into a BGRA8 atlas and populate `res->parts`
 // with instances of the images as described by `pass`.

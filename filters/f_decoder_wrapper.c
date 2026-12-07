@@ -490,8 +490,7 @@ static bool reinit_decoder(struct priv *p)
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "esplus");
             p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen hardware video plane");
-            MP_VERBOSE(p, "Selected decoder: esplus
-");
+            MP_VERBOSE(p, "Selected decoder: esplus\n");
             update_cached_values(p);
             return true;
         }

@@ -34,6 +34,15 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
                             int num_image_lists, bool changed, bool video_color_space,
                             int preferred_osd_format, struct sub_bitmaps *out);
 
+#ifdef ASS_NV_SPLIT
+// Nuvio split render (libass-nv ass_nv_set_split): `sharp` was rendered at the
+// OSD size, `soft` at 1/k of it. The soft images are drawn k times larger and
+// both lists are merged by ass_nv_image_key (libass's own stacking order).
+void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
+                                  ASS_Image *soft, int k, bool changed,
+                                  bool video_color_space, struct sub_bitmaps *out);
+#endif
+
 #if HAVE_SUBRANDR
 struct sbr_instanced_raster_pass;
 void mp_sub_packer_pack_sbr(struct mp_sub_packer *p, struct sbr_instanced_raster_pass *pass,

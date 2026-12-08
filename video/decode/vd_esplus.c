@@ -573,7 +573,12 @@ static struct mp_decoder *create(struct mp_filter *parent,
 
     p->params = (struct mp_image_params){
         .imgfmt = gl ? IMGFMT_ESPLUS_GL : IMGFMT_ESPLUS,
-        .hw_subfmt = gl ? IMGFMT_NV12 : 0,
+        // No sub-format: mpv's autoconvert passes a hardware frame straight
+        // to the VO only when (imgfmt, hw_subfmt) matches the VO's list, whose
+        // sub-formats are 0; esplus-gl[nv12] went to a converter that cannot
+        // handle it and the video chain died ("Cannot convert decoder/filter
+        // output", S95C 2026-12-08). The GL mapper does not read it.
+        .hw_subfmt = 0,
         .w = codec->disp_w > 0 ? codec->disp_w : w,
         .h = codec->disp_h > 0 ? codec->disp_h : h,
         .p_w = codec->par_w > 0 ? codec->par_w : 1,

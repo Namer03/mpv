@@ -14,6 +14,7 @@
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_hdr10plus.h"
 
 #define REORDER_DEPTH 8
 
@@ -34,6 +35,11 @@ struct priv {
     // frames are output instead of placeholders for the video plane.
     bool gl;
     bool eos_sent;
+    // Dolby Vision -> HDR10+ (MPV_ESPLUS_HDR10PLUS=1, plane only): the bytes
+    // sent for `held`, made once when it is taken.
+    struct esplus_hdr10p *hdr10p;
+    const uint8_t *send;
+    int send_len;
 };
 
 static const struct {
@@ -98,10 +104,20 @@ static bool convert(struct priv *p, struct demux_packet *pkt)
     return ok;
 }
 
+// The bytes for a packet just taken (after convert): with HDR10+ on, the
+// access unit with its HDR10+ SEI.
+static void take(struct priv *p, struct demux_packet *pkt)
+{
+    p->send = p->bsf ? p->out->data : pkt->buffer;
+    p->send_len = p->bsf ? p->out->size : pkt->len;
+    if (p->hdr10p)
+        p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len);
+}
+
 static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
 {
-    const void *data = p->bsf ? p->out->data : pkt->buffer;
-    int len = p->bsf ? p->out->size : pkt->len;
+    const void *data = p->send;
+    int len = p->send_len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
     return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
 }
@@ -212,6 +228,7 @@ static void process_gl(struct mp_filter *f)
             return;
         }
         p->held = pkt;
+        take(p, pkt);
     }
 
     switch (submit(p, p->held)) {
@@ -281,6 +298,7 @@ static void process(struct mp_filter *f)
             return;
         }
         p->held = pkt;
+        take(p, pkt);
     }
 
     switch (submit(p, p->held)) {
@@ -318,6 +336,8 @@ static void destroy(struct mp_filter *f)
     struct priv *p = f->priv;
 
     TA_FREEP(&p->held);
+    esplus_hdr10p_free(p->hdr10p);
+    p->hdr10p = NULL;
     av_bsf_free(&p->bsf);
     av_packet_free(&p->in);
     av_packet_free(&p->out);
@@ -338,6 +358,26 @@ static const struct mp_filter_info vd_esplus_filter = {
     .destroy = destroy,
 };
 
+// H.264 profile_idc from the codec header (avcC or an Annex B SPS), -1 if unknown.
+static int h264_profile(const struct mp_codec_params *c)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    if (d && n >= 4 && d[0] == 1)
+        return d[1];   // avcC: AVCProfileIndication
+    for (int i = 0; d && i + 4 < n; i++) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 7)
+            return d[i + 4];
+    }
+    if (c->lav_codecpar && c->lav_codecpar->profile > 0)
+        return c->lav_codecpar->profile & 0xff;
+    return -1;
+}
+
 static struct mp_decoder *create(struct mp_filter *parent,
                                  struct mp_codec_params *codec,
                                  const char *decoder)
@@ -352,6 +392,29 @@ static struct mp_decoder *create(struct mp_filter *parent,
     // EL marker; KhooLy's fork used codec->dovi_layer == 2).
     if (index < 0)
         return NULL;
+
+    // mpv decodes the video itself (FFmpeg, software) and draws it:
+    //  - MPV_ESPLUS_VIDEO=soft: Nuvio reopened the file after the TV refused it
+    //    ("prepare failed: the TV refused this video");
+    //  - H.264 High 10 / 4:2:2 / 4:4:4 (anime "Hi10P"): Samsung's decoder does
+    //    not take them (S95C 07/12/2026: prepare failed, error 0xfe6c1008).
+    const char *vmode = getenv("MPV_ESPLUS_VIDEO");
+    if (vmode && !strcmp(vmode, "soft")) {
+        mp_info(parent->log, "esplus: %s decoded by mpv (the TV refused this video)\n",
+                codec->codec);
+        return NULL;
+    }
+    if (!strcmp(codec->codec, "h264")) {
+        int prof = h264_profile(codec);
+        if (prof == 110 || prof == 122 || prof == 244 || prof == 44) {
+            mp_info(parent->log, "esplus: H.264 %s (profile %d): the TV does not decode "
+                    "it, mpv does (software)\n",
+                    prof == 110 ? "High 10 (Hi10P)" : prof == 122 ? "High 4:2:2" : "High 4:4:4",
+                    prof);
+            return NULL;
+        }
+        mp_verbose(parent->log, "esplus: H.264 profile %d\n", prof);
+    }
 
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
     if (!info || !info->hwdec_devs)
@@ -465,6 +528,15 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .chroma_location = codec->chroma_location,
         .rotate = codec->rotate,
     };
+    const char *h10 = getenv("MPV_ESPLUS_HDR10PLUS");
+    if (!gl && index == 1 && codec->dovi && h10 && !strcmp(h10, "1")) {
+        if (codec->dv_profile == 7 || codec->dv_profile == 8) {
+            p->hdr10p = esplus_hdr10p_new(p->log, codec->dv_profile);
+        } else {
+            MP_INFO(p, "Dolby Vision profile %d: no HDR10+ from it (only profiles 7 "
+                    "and 8 have an HDR10 base)\n", codec->dv_profile);
+        }
+    }
     if (gl)
         MP_INFO(p, "%s %dx%d decoded by the TV, drawn by mpv\n", codec->codec, w, h);
     else

@@ -531,6 +531,8 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
         return 0;
     }
     mp_assert(res <= len);
+    if (s->tap)
+        s->tap(s->pos, buf, res);
     // When reading succeeded we are obviously not at eof.
     s->eof = 0;
     s->pos += res;

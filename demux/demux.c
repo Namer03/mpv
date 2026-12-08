@@ -3808,6 +3808,16 @@ struct demuxer *demux_open_url(const char *url,
         talloc_free(priv_cancel);
         return NULL;
     }
+#if HAVE_TIZEN_ESPLUS
+    // Nuvio's subtitle reader takes the subtitle blocks from the bytes mpv
+    // already downloads, instead of asking the server again:
+    //   MPV_STREAM_TAP=<hex address of void tap(int64_t pos, const void *buf, int len)>
+    if (params->is_top_level && !params->external_stream) {
+        const char *tap = getenv("MPV_STREAM_TAP");
+        if (tap && *tap)
+            s->tap = (void (*)(int64_t, const void *, int))(uintptr_t)strtoull(tap, NULL, 16);
+    }
+#endif
     struct demuxer *d = demux_open(s, priv_cancel, params, global);
     if (d) {
         talloc_steal(d->in, priv_cancel);

@@ -108,16 +108,18 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF \
     -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_ICU=OFF
 
-# FFmpeg, libass and libplacebo as mpvNova (Laskco/mpvNova buildscripts/include/depinfo.sh).
-# Plus Nuvio's 32-bit Arm NEON for 10-bit H.264 (Hi10P, decoded on the CPU on
-# Tizen TVs; FFmpeg has it only for AArch64 and x86). The build is keyed to
-# the patch: a changed patch fetches and builds FFmpeg again.
+# FFmpeg master, pinned (the same commit as the Android build), plus Nuvio's
+# 32-bit Arm NEON for 10-bit H.264 (Hi10P, decoded on the CPU on Tizen TVs;
+# FFmpeg has it only for AArch64 and x86; checkasm passes on this commit).
+# The build is keyed to the commit and the patch: a change fetches and builds
+# FFmpeg again.
+ffref=2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036
 ffpatch=ffmpeg-arm-h264-10bit.patch
-ffkey=$(sha256sum "$src/third_party/$ffpatch" | cut -c1-16)
+ffkey=$( (echo "$ffref"; cat "$src/third_party/$ffpatch") | sha256sum | cut -c1-16)
 if [ "$(cat "$work/ffmpeg/.key" 2>/dev/null)" != "$ffkey" ]; then
     rm -rf "$work/ffmpeg"
 fi
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.1 "$ffpatch"
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git "$ffref" "$ffpatch"
 echo "$ffkey" > "$work/ffmpeg/.key"
 if [ ! -f "$work/ffmpeg/.done" ]; then
     # mbedTLS checks the CPU with getauxval, which the sysroot provides through
@@ -178,7 +180,8 @@ meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disable
     -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
     "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -DASS_EVENT_THREADS -DASS_NV_ARMV7_NOVA=1"
 
-fetch libplacebo https://github.com/haasn/libplacebo.git 40a885d63faf387477bddc62f2a147939eea9d3d
+# libplacebo master, pinned (this mpv needs >= 7.387; KhooLy built master here).
+fetch libplacebo https://github.com/haasn/libplacebo.git 15641865ddb3efa284edc3e323d46e6e91ac0c94
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \
@@ -192,7 +195,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
     -Dlua=disabled -Djavascript=disabled -Dcplugins=disabled -Diconv=disabled \
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Dcdda=disabled -Dlibcurl=disabled \
-    -Drubberband=disabled -Duchardet=disabled -Dvapoursynth=disabled \
+    -Dlibdovi=disabled -Drubberband=disabled -Duchardet=disabled -Dvapoursynth=disabled \
     -Dzimg=disabled -Dzlib=disabled -Djpeg=disabled -Dsdl2-gamepad=disabled \
     -Dsdl2-audio=disabled -Dsdl2-video=disabled -Dalsa=disabled -Djack=disabled \
     -Dopenal=disabled -Dpipewire=disabled -Dpulse=disabled -Dsndio=disabled \

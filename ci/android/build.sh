@@ -108,7 +108,7 @@ if [ ! -f "$work/dovi_tool/.done" ]; then
     touch "$work/dovi_tool/.done"
 fi
 
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.0.1 ffmpeg-mediacodec.patch
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036 ffmpeg-mediacodec.patch
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     cd "$work/ffmpeg/build"

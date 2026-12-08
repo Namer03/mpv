@@ -9,7 +9,7 @@ before configuring FFmpeg:
 git apply /path/to/ffmpeg-mediacodec.patch
 ```
 
-It is generated against FFmpeg `bf1b838` and mirrors Media3's Android decoder
+It is generated against FFmpeg master `2fd6d21f76` (moved from `bf1b838`) and mirrors Media3's Android decoder
 behavior:
 
 - Dolby Vision decoder selection follows Media3's `MediaCodecVideoRenderer`

@@ -1,5 +1,5 @@
 diff --git a/libavcodec/arm/Makefile b/libavcodec/arm/Makefile
-index 6136010..99054c8 100644
+index d40cfc14e3..cb5810be3b 100644
 --- a/libavcodec/arm/Makefile
 +++ b/libavcodec/arm/Makefile
 @@ -99,11 +99,16 @@ NEON-OBJS-$(CONFIG_AUDIODSP)           += arm/audiodsp_init_neon.o      \
@@ -23,7 +23,7 @@ index 6136010..99054c8 100644
  NEON-OBJS-$(CONFIG_HPELDSP)            += arm/hpeldsp_init_neon.o       \
                                            arm/hpeldsp_neon.o
 diff --git a/libavcodec/arm/h264chroma_init_arm.c b/libavcodec/arm/h264chroma_init_arm.c
-index 5c7d523..431f651 100644
+index 5c7d523186..431f651eff 100644
 --- a/libavcodec/arm/h264chroma_init_arm.c
 +++ b/libavcodec/arm/h264chroma_init_arm.c
 @@ -40,6 +40,15 @@ void ff_avg_h264_chroma_mc4_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t str
@@ -59,7 +59,7 @@ index 5c7d523..431f651 100644
  }
 diff --git a/libavcodec/arm/h264cmc10_neon.S b/libavcodec/arm/h264cmc10_neon.S
 new file mode 100755
-index 0000000..b1b1847
+index 0000000000..b1b18471ea
 --- /dev/null
 +++ b/libavcodec/arm/h264cmc10_neon.S
 @@ -0,0 +1,291 @@
@@ -356,7 +356,7 @@ index 0000000..b1b1847
 +h264_chroma_mc2_10 avg
 diff --git a/libavcodec/arm/h264dsp10_neon.S b/libavcodec/arm/h264dsp10_neon.S
 new file mode 100755
-index 0000000..461d3a1
+index 0000000000..461d3a1c0d
 --- /dev/null
 +++ b/libavcodec/arm/h264dsp10_neon.S
 @@ -0,0 +1,746 @@
@@ -1107,7 +1107,7 @@ index 0000000..461d3a1
 +biweight10 8
 +biweight10 4
 diff --git a/libavcodec/arm/h264dsp_init_arm.c b/libavcodec/arm/h264dsp_init_arm.c
-index 80c2620..b6c4a10 100644
+index 80c2620637..b6c4a107dc 100644
 --- a/libavcodec/arm/h264dsp_init_arm.c
 +++ b/libavcodec/arm/h264dsp_init_arm.c
 @@ -36,6 +36,47 @@ void ff_h264_h_loop_filter_chroma_neon(uint8_t *pix, ptrdiff_t stride, int alpha
@@ -1203,7 +1203,7 @@ index 80c2620..b6c4a10 100644
  }
 diff --git a/libavcodec/arm/h264idct10_neon.S b/libavcodec/arm/h264idct10_neon.S
 new file mode 100755
-index 0000000..0403464
+index 0000000000..04034641b8
 --- /dev/null
 +++ b/libavcodec/arm/h264idct10_neon.S
 @@ -0,0 +1,490 @@
@@ -1699,7 +1699,7 @@ index 0000000..0403464
 +endconst
 diff --git a/libavcodec/arm/h264pred10_neon.S b/libavcodec/arm/h264pred10_neon.S
 new file mode 100755
-index 0000000..e115407
+index 0000000000..e115407209
 --- /dev/null
 +++ b/libavcodec/arm/h264pred10_neon.S
 @@ -0,0 +1,378 @@
@@ -2082,7 +2082,7 @@ index 0000000..e115407
 +        .long           0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 +endconst
 diff --git a/libavcodec/arm/h264pred_init_arm.c b/libavcodec/arm/h264pred_init_arm.c
-index cc324d7..0544523 100644
+index cc324d7dca..0544523ec1 100644
 --- a/libavcodec/arm/h264pred_init_arm.c
 +++ b/libavcodec/arm/h264pred_init_arm.c
 @@ -45,6 +45,26 @@ void ff_pred8x8_0lt_dc_neon(uint8_t *src, ptrdiff_t stride);
@@ -2150,7 +2150,7 @@ index cc324d7..0544523 100644
  
 diff --git a/libavcodec/arm/h264qpel10_neon.S b/libavcodec/arm/h264qpel10_neon.S
 new file mode 100755
-index 0000000..6176197
+index 0000000000..61761973f9
 --- /dev/null
 +++ b/libavcodec/arm/h264qpel10_neon.S
 @@ -0,0 +1,209 @@
@@ -2364,7 +2364,7 @@ index 0000000..6176197
 +        qpel_all        put, 16
 +        qpel_all        avg, 16
 diff --git a/libavcodec/arm/h264qpel_init_arm.c b/libavcodec/arm/h264qpel_init_arm.c
-index 71237be..2695675 100644
+index 71237be359..26956759dd 100644
 --- a/libavcodec/arm/h264qpel_init_arm.c
 +++ b/libavcodec/arm/h264qpel_init_arm.c
 @@ -94,6 +94,23 @@ void ff_avg_h264_qpel8_mc13_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t str

@@ -229,6 +229,11 @@ struct esplus {
     // it writes a new picture into a buffer mpv still shows. Counted apart.
     uint64_t st_prev_pts;
     int st_back, st_reuse, st_logged;
+    // After a seek the TV went quiet in "mpv draws" (no seek_done, no frames,
+    // error 0xfe6c1008 ~20 s later; S95C 2026-12-08): what was fed after it.
+    int64_t seek_t;
+    atomic_int seek_sub[2];
+    bool seek_frame_logged;
     void *held_surf[ESPLUS_FQ];
     int held_n;
 };
@@ -422,6 +427,14 @@ static void on_seek_done(void *ud)
     struct esplus *e = ud;
     atomic_store(&e->seeking, false);
     mp_verbose(e->log, "seek_done (thread %lu)\n", (unsigned long)syscall(SYS_gettid));
+    if (e->gl) {
+        mp_mutex_lock(&e->fq_lock);
+        int64_t t = e->seek_t;
+        mp_mutex_unlock(&e->fq_lock);
+        mp_info(e->log, "mpv video: seek_done %.0f ms after the seek; fed since: %d audio, "
+                "%d video packets\n", t ? (mp_time_ns() - t) / 1e6 : -1.0,
+                atomic_load(&e->seek_sub[0]), atomic_load(&e->seek_sub[1]));
+    }
     wake(ud, -1);
 }
 
@@ -607,6 +620,12 @@ static void on_frame_gl(const void *pkt, void *ud)
                     surf, e->held_n);
         }
         e->st_prev_pts = pts;
+        if (e->seek_t && !e->seek_frame_logged) {
+            e->seek_frame_logged = true;
+            MP_INFO(e, "mpv video: first frame after the seek: pts %.3f, %.0f ms after it%s\n",
+                    pts / 1e3, (mp_time_ns() - e->seek_t) / 1e6,
+                    e->seek_pending ? " (another seek is pending)" : "");
+        }
     }
     if (!surf) {
         e->st_drop_full++;
@@ -764,7 +783,15 @@ static void gl_report(struct esplus *e, int64_t now)
             e->st_back, e->st_reuse);
     e->st_in_win = e->st_in;
     e->st_out_win = e->st_out;
+    int64_t seek_t = e->seek_t;
     mp_mutex_unlock(&e->fq_lock);
+    if (seek_t && atomic_load(&e->seeking)) {
+        MP_INFO(e, "mpv video: the TV is still seeking, %.0f ms after the seek; fed since: "
+                "%d audio, %d video packets; ready audio %d video %d\n",
+                (now - seek_t) / 1e6, atomic_load(&e->seek_sub[0]),
+                atomic_load(&e->seek_sub[1]), atomic_load(&e->ready[0]),
+                atomic_load(&e->ready[1]));
+    }
     e->st_t = now;
 }
 
@@ -859,6 +886,8 @@ static void teardown(struct esplus *e)
     e->st_ret = e->st_in_win = e->st_out_win = 0;
     e->st_prev_pts = 0;
     e->st_back = e->st_reuse = e->st_logged = e->held_n = 0;
+    e->seek_t = 0;
+    e->seek_frame_logged = false;
     mp_mutex_unlock(&e->fq_lock);
     atomic_store(&e->eos_seen, false);
     mp_mutex_lock(&e->probe_lock);
@@ -1316,11 +1345,21 @@ static enum esplus_submit submit_ex(struct esplus *e, enum esplus_stream type,
         }
         e->seek_pending = false;
         e->color_sent = false;
+        if (e->gl) {
+            mp_mutex_lock(&e->fq_lock);
+            e->seek_t = mp_time_ns();
+            e->seek_frame_logged = false;
+            mp_mutex_unlock(&e->fq_lock);
+            atomic_store(&e->seek_sub[0], 0);
+            atomic_store(&e->seek_sub[1], 0);
+            MP_INFO(e, "mpv video: the TV seeks to %.3f s\n", ms / 1e3);
+        }
     }
     res = ESPLUS_AGAIN;
     if (!atomic_load(&e->ready[type]))
         goto done;
     void *h = e->h;
+    atomic_fetch_add(&e->seek_sub[type], 1);
     int count = e->submitted[type]++;
     bool serial = e->serial;
     if (serial)

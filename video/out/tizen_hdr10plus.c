@@ -59,9 +59,10 @@ struct esplus_hdr10p {
     int out_cap;
     int dv_profile;
     // stats
-    int n_au, n_rpu, n_sei, n_fail, n_norpu;
+    int n_au, n_rpu, n_sei, n_fail, n_norpu, n_native;
+    int tot_au, tot_native;
     int64_t t_log;
-    bool logged_first, logged_l6;
+    bool logged_first, logged_l6, logged_native, logged_ours;
     double last_min, last_avg, last_max;
 };
 
@@ -99,8 +100,10 @@ void esplus_hdr10p_free(struct esplus_hdr10p *h)
     if (!h)
         return;
     mp_info(h->log, "done: %d pictures, %d with Dolby Vision data, %d HDR10+ added, "
-            "%d unreadable, %d without RPU\n",
-            h->n_au, h->n_rpu, h->n_sei, h->n_fail, h->n_norpu);
+            "%d unreadable, %d without RPU, %d with the file's own HDR10+ "
+            "(whole file so far: %d of %d pictures had their own HDR10+)\n",
+            h->n_au, h->n_rpu, h->n_sei, h->n_fail, h->n_norpu, h->n_native,
+            h->tot_native, h->tot_au);
     ff_dovi_ctx_unref(h->dovi);
     av_free(h->dovi);
     av_free(h->rbsp);
@@ -225,6 +228,30 @@ static int make_sei(struct esplus_hdr10p *h, const AVDOVIDmLevel1 *l1,
     return o;
 }
 
+// A whole NAL as hex, for comparing the file's own HDR10+ SEI with ours.
+static void log_hex(struct esplus_hdr10p *h, const char *what, const uint8_t *b, int n)
+{
+    char s[3 * 256 + 1];
+    int m = MPMIN(n, 256), o = 0;
+    for (int k = 0; k < m; k++)
+        o += snprintf(s + o, sizeof(s) - o, "%02x%s", b[k], k + 1 < m ? " " : "");
+    mp_info(h->log, "%s (%d bytes%s): %s\n", what, n, n > m ? ", first 256" : "", s);
+}
+
+// A prefix SEI NAL carrying HDR10+: user_data_registered_itu_t_t35 with
+// USA / Samsung / provider code 1 / application 4.
+static bool is_hdr10p_sei(const uint8_t *nal, int n)
+{
+    static const uint8_t id[6] = {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04};
+    if (n < 10 || ((nal[0] >> 1) & 0x3f) != 39)
+        return false;
+    for (int k = 2; k + 6 <= n && k < 16; k++) {
+        if (!memcmp(nal + k, id, 6))
+            return true;
+    }
+    return false;
+}
+
 const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
                                    int len, int *out_len)
 {
@@ -232,7 +259,9 @@ const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
     if (!h || !in || len < 8)
         return in;
     h->n_au++;
+    h->tot_au++;
     int rpu_at = -1, rpu_end = 0, vcl_at = -1, sc;
+    int nat_at = -1, nat_end = 0;
     int i = find_sc(in, len, 0, &sc);
     while (i < len) {
         int ps = i + sc;
@@ -243,19 +272,36 @@ const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
                 rpu_at = ps;
                 rpu_end = next;
             }
+            if (type == 39 && nat_at < 0 && vcl_at < 0 && is_hdr10p_sei(in + ps, next - ps)) {
+                nat_at = ps;
+                nat_end = next;
+            }
             if (type < 32 && vcl_at < 0)
                 vcl_at = i;
         }
         i = next;
     }
+    if (nat_at >= 0) {
+        h->n_native++;
+        h->tot_native++;
+        while (nat_end > nat_at && in[nat_end - 1] == 0)
+            nat_end--;
+        if (!h->logged_native) {
+            h->logged_native = true;
+            mp_info(h->log, "the file has its own HDR10+ (picture %d): kept as it is, "
+                    "ours is not added where it is present\n", h->tot_au);
+            log_hex(h, "the file's own HDR10+ SEI", in + nat_at, nat_end - nat_at);
+        }
+    }
 
     int64_t now = mp_time_ns();
     if (now - h->t_log >= MP_TIME_S_TO_NS(10)) {
         mp_info(h->log, "%d pictures in 10 s: %d with Dolby Vision data, %d HDR10+ added, "
-                "%d unreadable, %d without RPU; scene now min %.3f / avg %.0f / max %.0f nits\n",
-                h->n_au, h->n_rpu, h->n_sei, h->n_fail, h->n_norpu,
+                "%d unreadable, %d without RPU, %d with the file's own HDR10+; "
+                "scene now min %.3f / avg %.0f / max %.0f nits\n",
+                h->n_au, h->n_rpu, h->n_sei, h->n_fail, h->n_norpu, h->n_native,
                 h->last_min, h->last_avg, h->last_max);
-        h->n_au = h->n_rpu = h->n_sei = h->n_fail = h->n_norpu = 0;
+        h->n_au = h->n_rpu = h->n_sei = h->n_fail = h->n_norpu = h->n_native = 0;
         h->t_log = now;
     }
 
@@ -318,6 +364,12 @@ const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
         h->n_fail++;
         return in;
     }
+    if (!h->logged_ours) {
+        h->logged_ours = true;
+        log_hex(h, "our HDR10+ SEI (from the Dolby Vision data of the first picture that has it)", sei, sl);
+    }
+    if (nat_at >= 0)
+        return in;   // the file's own HDR10+ goes to the TV untouched
     if (!grow(&h->out, &h->out_cap, len + sl + 4)) {
         h->n_fail++;
         return in;

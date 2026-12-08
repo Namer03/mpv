@@ -20,6 +20,7 @@
 #include "osdep/timer.h"
 #include "mpv_talloc.h"
 
+#include "tizen_esplus.h"
 #include "tizen_hdr10plus.h"
 
 typedef struct {
@@ -64,6 +65,12 @@ struct esplus_hdr10p {
     int64_t t_log;
     bool logged_first, logged_l6, logged_native, logged_ours;
     double last_min, last_avg, last_max;
+    // The last picture's HDR10+ as ITU-T T.35 bytes (for the packet field) and
+    // the static values (level 6) for the TV's colour info.
+    uint8_t t35[256];
+    int t35_len;
+    double lum_max, lum_min;
+    unsigned max_cll, max_fall;
 };
 
 static double pq_nits(int code)
@@ -143,7 +150,12 @@ static int find_sc(const uint8_t *b, int len, int i, int *sc)
     return len;
 }
 
-// HDR10+ (ST 2094-40, one window, no tone-mapping curve) from DV level 1.
+// HDR10+ (ST 2094-40, one window) from DV level 1, in the shape of the
+// HDR10+ the TV shows its badge for (the file's own SEI in imMortal's
+// Interstellar, S95C 2026-12-08): targeted display 500 nits, a tone-mapping
+// curve (knee 0/0, nine straight-line anchors) and the 99.98 % value in the
+// second percentile slot (labelled 5 %). Also keeps the T.35 bytes (h->t35)
+// for the packet's own HDR10+ field.
 static int make_sei(struct esplus_hdr10p *h, const AVDOVIDmLevel1 *l1,
                     uint8_t *sei, int cap)
 {
@@ -156,7 +168,7 @@ static int make_sei(struct esplus_hdr10p *h, const AVDOVIDmLevel1 *l1,
     d->itu_t_t35_country_code = 0xB5;
     d->application_version = 1;
     d->num_windows = 1;
-    d->targeted_system_display_maximum_luminance = (AVRational){0, 1};
+    d->targeted_system_display_maximum_luminance = (AVRational){500, 1};
     AVHDRPlusColorTransformParams *w = &d->params[0];
     int vmax = MPCLAMP(lrint(mx * 10), 0, 100000);
     for (int i = 0; i < 3; i++)
@@ -175,8 +187,16 @@ static int make_sei(struct esplus_hdr10p *h, const AVDOVIDmLevel1 *l1,
         w->distribution_maxrgb[i].percentile =
             (AVRational){MPCLAMP(lrint(pq_nits(lrint(q)) * 10), 0, 100000), 100000};
     }
+    // The HDR10+ convention: slot 1 (labelled 5 %) carries the 99.98 % value.
+    w->distribution_maxrgb[1].percentile = (AVRational){vmax, 100000};
     w->fraction_bright_pixels = (AVRational){0, 1};
-    w->tone_mapping_flag = 0;
+    w->tone_mapping_flag = 1;
+    w->knee_point_x = (AVRational){0, 4095};
+    w->knee_point_y = (AVRational){0, 4095};
+    w->num_bezier_curve_anchors = 9;
+    static const int anchors[9] = {102, 205, 307, 410, 512, 614, 717, 819, 922};
+    for (int i = 0; i < 9; i++)
+        w->bezier_curve_anchors[i] = (AVRational){anchors[i], 1023};
     w->color_saturation_mapping_flag = 0;
 
     uint8_t *t35 = NULL;
@@ -207,6 +227,10 @@ static int make_sei(struct esplus_hdr10p *h, const AVDOVIDmLevel1 *l1,
     }
     memcpy(raw + k, hdr, 6);
     memcpy(raw + k + 6, t35, n);
+    if (psize <= (int)sizeof(h->t35)) {
+        memcpy(h->t35, raw + k, psize);
+        h->t35_len = psize;
+    }
     k += psize;
     raw[k++] = 0x80;   // rbsp_trailing_bits
     av_free(t35);
@@ -253,9 +277,11 @@ static bool is_hdr10p_sei(const uint8_t *nal, int n)
 }
 
 const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
-                                   int len, int *out_len)
+                                   int len, int *out_len, struct esplus_hdr_info *hi)
 {
     *out_len = len;
+    if (hi)
+        *hi = (struct esplus_hdr_info){0};
     if (!h || !in || len < 8)
         return in;
     h->n_au++;
@@ -349,6 +375,10 @@ const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
                 l6->l6.max_luminance, l6->l6.min_luminance / 10000.0,
                 l6->l6.max_cll, l6->l6.max_fall);
         h->logged_l6 = true;
+        h->lum_max = l6->l6.max_luminance;
+        h->lum_min = l6->l6.min_luminance / 10000.0;
+        h->max_cll = l6->l6.max_cll;
+        h->max_fall = l6->l6.max_fall;
     }
     if (!l1) {
         av_free(md);
@@ -381,11 +411,22 @@ const uint8_t *esplus_hdr10p_apply(struct esplus_hdr10p *h, const uint8_t *in,
     memcpy(h->out + vcl_at + 4 + sl, in + vcl_at, len - vcl_at);
     *out_len = len + 4 + sl;
     h->n_sei++;
+    // The same HDR10+ through the packet's own HDR10+ field too.
+    if (hi && h->t35_len > 0) {
+        hi->t35 = h->t35;
+        hi->t35_len = h->t35_len;
+        hi->lum_max = h->lum_max;
+        hi->lum_min = h->lum_min;
+        hi->max_cll = h->max_cll;
+        hi->max_fall = h->max_fall;
+    }
     if (!h->logged_first) {
         h->logged_first = true;
         mp_info(h->log, "first HDR10+ added: scene min %.3f / avg %.0f / max %.0f nits "
-                "(DV level 1 PQ %u / %u / %u), SEI %d bytes\n",
-                h->last_min, h->last_avg, h->last_max, v.min_pq, v.avg_pq, v.max_pq, sl);
+                "(DV level 1 PQ %u / %u / %u), SEI %d bytes, also as the packet's HDR10+ "
+                "(%d bytes T.35)\n",
+                h->last_min, h->last_avg, h->last_max, v.min_pq, v.avg_pq, v.max_pq, sl,
+                h->t35_len);
     }
     return h->out;
 }

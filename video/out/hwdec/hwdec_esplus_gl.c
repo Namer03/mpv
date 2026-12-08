@@ -204,6 +204,8 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     if (mapper->src->imgfmt != IMGFMT_ESPLUS_GL)
         return -1;
     struct esplus_frame *fr = (struct esplus_frame *)mapper->src->planes[3];
+    if (fr && !fr->e && !fr->surf)
+        return 0;   // vd_esplus's stand-in picture: nothing new to show
     if (!fr || !fr->surf || !esplus_frame_valid(fr)) {
         p->n_fails++;
         return -1;   // the player went away (seek past the end, next file)

@@ -387,6 +387,16 @@ int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
     int res = CONTROL_UNKNOWN;
     if (p->is_group) {
         mp_assert(p->num_children);
+        if (cmd == VDCTRL_CHECK_OUTPUT_STALLED) {
+            bool any_stalled = false;
+            for (int i = 0; i < p->num_children; i++) {
+                bool child_stalled = false;
+                res = mp_decoder_wrapper_control(p->children[i], cmd, &child_stalled);
+                any_stalled |= child_stalled;
+            }
+            *(bool *)arg = any_stalled;
+            return res;
+        }
         for (int i = 0; i < p->num_children; i++) {
             // Forward control to all children, but get the result from the last
             // one. Currently it is used only for same decoders, so we care only

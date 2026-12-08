@@ -84,6 +84,9 @@ enum dec_ctrl {
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
+    // bool*: the decoder holds output back until mpv consumes what it has
+    // (mpvNova MediaCodec drain; Tizen "mpv draws" stand-in picture)
+    VDCTRL_CHECK_OUTPUT_STALLED,
 };
 
 int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,

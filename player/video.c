@@ -522,6 +522,21 @@ static bool have_new_frame(struct MPContext *mpctx, bool eof)
     return mpctx->num_next_frames >= get_req_frames(mpctx, eof);
 }
 
+// The decoder says it holds output back until mpv uses the frames it has: go
+// on with fewer frames than usual (from mpvNova's mediacodec-drain-stall).
+static bool check_for_output_stalled(struct MPContext *mpctx)
+{
+    struct vo_chain *vo_c = mpctx->vo_chain;
+
+    if (!vo_c || !vo_c->track || !vo_c->track->dec)
+        return false;
+
+    bool stalled = false;
+    mp_decoder_wrapper_control(vo_c->track->dec,
+                               VDCTRL_CHECK_OUTPUT_STALLED, &stalled);
+    return stalled;
+}
+
 // Fill mpctx->next_frames[] with a newly filtered or decoded image.
 // logical_eof: is set to true if there is EOF after currently queued frames
 // returns VD_* code
@@ -554,7 +569,8 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
     if (vo_c->is_sparse)
         hrseek = false;
 
-    if (have_new_frame(mpctx, false))
+    bool output_stalled = check_for_output_stalled(mpctx);
+    if (have_new_frame(mpctx, output_stalled))
         return VD_NEW_FRAME;
 
     // Get a new frame if we need one.
@@ -619,7 +635,8 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
         *logical_eof = true;
     }
 
-    return have_new_frame(mpctx, r <= 0) ? VD_NEW_FRAME : r;
+    output_stalled = check_for_output_stalled(mpctx);
+    return have_new_frame(mpctx, r <= 0 || output_stalled) ? VD_NEW_FRAME : r;
 }
 
 static bool check_for_hwdec_fallback(struct MPContext *mpctx)
@@ -942,7 +959,7 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     // Tolerate some desync to avoid frame dropping due to jitter. Without
     // display timing the difference is stale, and only a shown frame brings
     // the timing back.
-    av_diff /= opts->playback_speed;
+    av_diff /= get_playback_speed(mpctx);
     if (drop && !isnan(time_left) && fabs(av_diff) >= 0.020 &&
         fabs(av_diff) / vsync >= 1)
         drop_repeat = -av_diff / vsync; // round towards 0

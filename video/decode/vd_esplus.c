@@ -497,10 +497,9 @@ static struct mp_decoder *create(struct mp_filter *parent,
         if (codec->codec && strcmp(codec->codec, codecs[n].codec) == 0)
             index = n;
     }
-    // A Dolby Vision enhancement layer never reaches here: f_decoder_wrapper
-    // offers esplus only to tracks that are not dependent_track (upstream's
-    // EL marker; KhooLy's fork used codec->dovi_layer == 2).
-    if (index < 0)
+    // Not for a Dolby Vision enhancement layer: KhooLy's split EL
+    // (dovi_layer 2); f_decoder_wrapper also skips upstream's dependent_track.
+    if (index < 0 || codec->dovi_layer == 2)
         return NULL;
 
     // mpv decodes the video itself (FFmpeg, software) and draws it:

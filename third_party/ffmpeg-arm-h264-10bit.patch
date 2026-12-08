@@ -1,8 +1,12 @@
 diff --git a/libavcodec/arm/Makefile b/libavcodec/arm/Makefile
-index 6136010..80dc166 100644
+index 6136010..5d2a107 100644
 --- a/libavcodec/arm/Makefile
 +++ b/libavcodec/arm/Makefile
-@@ -104,6 +104,7 @@ NEON-OBJS-$(CONFIG_H264DSP)            += arm/h264dsp_neon.o            \
+@@ -101,9 +101,11 @@ NEON-OBJS-$(CONFIG_BLOCKDSP)           += arm/blockdsp_init_neon.o      \
+ NEON-OBJS-$(CONFIG_G722DSP)            += arm/g722dsp_neon.o
+ NEON-OBJS-$(CONFIG_H264CHROMA)         += arm/h264cmc_neon.o
+ NEON-OBJS-$(CONFIG_H264DSP)            += arm/h264dsp_neon.o            \
++                                          arm/h264dsp10_neon.o          \
                                            arm/h264idct_neon.o
  NEON-OBJS-$(CONFIG_H264PRED)           += arm/h264pred_neon.o
  NEON-OBJS-$(CONFIG_H264QPEL)           += arm/h264qpel_neon.o           \
@@ -10,6 +14,644 @@ index 6136010..80dc166 100644
                                            arm/hpeldsp_neon.o
  NEON-OBJS-$(CONFIG_HPELDSP)            += arm/hpeldsp_init_neon.o       \
                                            arm/hpeldsp_neon.o
+diff --git a/libavcodec/arm/h264dsp10_neon.S b/libavcodec/arm/h264dsp10_neon.S
+new file mode 100755
+index 0000000..ac845b4
+--- /dev/null
++++ b/libavcodec/arm/h264dsp10_neon.S
+@@ -0,0 +1,581 @@
++/*
++ * H.264 10-bit loop filter, 32-bit Arm NEON
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/arm/asm.S"
++
++/*
++ * Samples are 16-bit lanes, 8 of them in a q register: one q register is
++ * 8 pixels of a row (vertical edges) or 8 rows of a column (horizontal
++ * edges, after a transpose). alpha, beta and tc0 are given for 8-bit and
++ * scaled by 4 here, as in h264dsp_template.c.
++ */
++
++@ Returns when alpha or beta is 0 or every tc0 is negative; otherwise
++@ scales alpha (r2) and beta (r3) and puts tc0[0..3] as s16 in \d.
++.macro  lf_start_10     d, q
++        ldr             r12, [sp]
++        tst             r2,  r2
++        ldr             r12, [r12]
++        it              ne
++        tstne           r3,  r3
++        vmov.32         \d[0], r12
++        and             r12, r12, r12, lsl #16
++        it              eq
++        bxeq            lr
++        ands            r12, r12, r12, lsl #8
++        it              lt
++        bxlt            lr
++        lsl             r2,  r2,  #2
++        lsl             r3,  r3,  #2
++        vmovl.s8        \q,  \d
++.endm
++
++.macro  lf_start_intra_10
++        tst             r2,  r2
++        it              ne
++        tstne           r3,  r3
++        it              eq
++        bxeq            lr
++        lsl             r2,  r2,  #2
++        lsl             r3,  r3,  #2
++.endm
++
++@ 8 rows of 8 u16 in q3, q10, q9, q8, q0, q1, q2, q11 -> 8 columns, same registers.
++.macro  transpose_luma_in
++        vtrn.16         q3,  q10
++        vtrn.16         q9,  q8
++        vtrn.16         q0,  q1
++        vtrn.16         q2,  q11
++        vtrn.32         q3,  q9
++        vtrn.32         q10, q8
++        vtrn.32         q0,  q2
++        vtrn.32         q1,  q11
++        vswp            d7,  d0
++        vswp            d21, d2
++        vswp            d19, d4
++        vswp            d17, d22
++.endm
++
++@ Two 4x4 u16 transposes: q a, b, c, d with rows 0-3 in the low halves and
++@ rows 4-7 in the high halves <-> columns.
++.macro  transpose_4x8_16 a, b, c, d
++        vtrn.16         \a,  \b
++        vtrn.16         \c,  \d
++        vtrn.32         \a,  \c
++        vtrn.32         \b,  \d
++.endm
++
++@ Normal (bS < 4) luma filter on 8 lanes.
++@ in:  q10 p2, q9 p1, q8 p0, q0 q0, q1 q1, q2 q2, q12 tc0 (s16, scaled)
++@ out: q4 p1, q8 p0, q0 q0, q5 q1
++.macro  luma_filter_10
++        vdup.16         q11, r2                 @ alpha
++        vabd.u16        q6,  q8,  q0            @ abs(p0 - q0)
++        vabd.u16        q14, q9,  q8            @ abs(p1 - p0)
++        vabd.u16        q15, q1,  q0            @ abs(q1 - q0)
++        vclt.u16        q6,  q6,  q11           @ < alpha
++        vdup.16         q11, r3                 @ beta
++        vclt.s16        q7,  q12, #0
++        vclt.u16        q14, q14, q11           @ < beta
++        vclt.u16        q15, q15, q11           @ < beta
++        vbic            q6,  q6,  q7
++        vabd.u16        q4,  q10, q8            @ abs(p2 - p0)
++        vand            q6,  q6,  q14
++        vabd.u16        q5,  q2,  q0            @ abs(q2 - q0)
++        vclt.u16        q4,  q4,  q11           @ < beta
++        vand            q6,  q6,  q15
++        vclt.u16        q5,  q5,  q11           @ < beta
++        vand            q4,  q4,  q6
++        vand            q5,  q5,  q6
++        vand            q12, q12, q6            @ tc0, 0 where not filtered
++        vrhadd.u16      q14, q8,  q0            @ (p0 + q0 + 1) >> 1
++        vsub.i16        q6,  q12, q4            @ tc = tc0 + ap + aq
++        vqadd.u16       q7,  q9,  q12
++        vhadd.u16       q10, q10, q14
++        vsub.i16        q6,  q6,  q5
++        vhadd.u16       q14, q2,  q14
++        vmin.u16        q7,  q7,  q10
++        vqsub.u16       q11, q9,  q12
++        vqadd.u16       q2,  q1,  q12
++        vmax.u16        q7,  q7,  q11           @ p1'
++        vqsub.u16       q11, q1,  q12
++        vmin.u16        q14, q2,  q14
++        vsub.i16        q2,  q0,  q8            @ q0 - p0
++        vmax.u16        q14, q14, q11           @ q1'
++        vshl.i16        q2,  q2,  #2
++        vsub.i16        q10, q9,  q1            @ p1 - q1
++        vadd.i16        q2,  q2,  q10
++        vrshr.s16       q2,  q2,  #3            @ delta
++        vbsl            q4,  q7,  q9
++        vbsl            q5,  q14, q1
++        vneg.s16        q7,  q6
++        vmin.s16        q2,  q2,  q6
++        vmax.s16        q2,  q2,  q7
++        vmov.i16        q11, #0
++        vmvn.i16        q12, #0xfc00            @ 1023
++        vadd.i16        q8,  q8,  q2
++        vsub.i16        q0,  q0,  q2
++        vmax.s16        q8,  q8,  q11
++        vmax.s16        q0,  q0,  q11
++        vmin.s16        q8,  q8,  q12
++        vmin.s16        q0,  q0,  q12
++.endm
++
++@ Strong (bS = 4) luma filter on 8 lanes.
++@ in:  q3 p3, q10 p2, q9 p1, q8 p0, q0 q0, q1 q1, q2 q2, q11 q3
++@ out: q3 p3, q10 p2, q5 p1, q13 p0, q4 q0, q6 q1, q2 q2, q11 q3
++.macro  luma_intra_filter_10
++        vdup.16         q4,  r2                 @ alpha
++        vdup.16         q5,  r3                 @ beta
++        vabd.u16        q14, q8,  q0            @ abs(p0 - q0)
++        vabd.u16        q6,  q9,  q8            @ abs(p1 - p0)
++        vabd.u16        q7,  q1,  q0            @ abs(q1 - q0)
++        vclt.u16        q12, q14, q4
++        vclt.u16        q6,  q6,  q5
++        vclt.u16        q7,  q7,  q5
++        vshr.u16        q4,  q4,  #2
++        vand            q12, q12, q6
++        vmov.i16        q6,  #2
++        vand            q12, q12, q7            @ filtered
++        vadd.i16        q4,  q4,  q6            @ (alpha >> 2) + 2
++        vclt.u16        q7,  q14, q4
++        vabd.u16        q14, q10, q8            @ abs(p2 - p0)
++        vabd.u16        q15, q2,  q0            @ abs(q2 - q0)
++        vand            q7,  q7,  q12
++        vclt.u16        q14, q14, q5
++        vclt.u16        q15, q15, q5
++        vand            q14, q14, q7            @ p side: 3 taps
++        vand            q15, q15, q7            @ q side: 3 taps
++
++        vadd.i16        q4,  q9,  q8
++        vadd.i16        q4,  q4,  q0            @ p1 + p0 + q0
++        vadd.i16        q5,  q10, q4            @ p2 + p1 + p0 + q0
++        vadd.i16        q6,  q5,  q4
++        vadd.i16        q6,  q6,  q1            @ p2 + 2p1 + 2p0 + 2q0 + q1
++        vadd.i16        q7,  q3,  q10
++        vadd.i16        q7,  q7,  q7
++        vadd.i16        q7,  q7,  q5            @ 2p3 + 3p2 + p1 + p0 + q0
++        vadd.i16        q13, q9,  q9
++        vadd.i16        q13, q13, q8
++        vadd.i16        q13, q13, q1            @ 2p1 + p0 + q1
++        vrshr.u16       q5,  q5,  #2
++        vrshr.u16       q6,  q6,  #3
++        vrshr.u16       q7,  q7,  #3
++        vrshr.u16       q13, q13, #2
++        vbif            q13, q8,  q12
++        vbit            q13, q6,  q14           @ p0
++        vbit            q10, q7,  q14           @ p2
++        vbif            q5,  q9,  q14           @ p1
++
++        vadd.i16        q4,  q1,  q0
++        vadd.i16        q4,  q4,  q8            @ q1 + q0 + p0
++        vadd.i16        q6,  q2,  q4            @ q2 + q1 + q0 + p0
++        vadd.i16        q7,  q6,  q4
++        vadd.i16        q7,  q7,  q9            @ q2 + 2q1 + 2q0 + 2p0 + p1
++        vadd.i16        q4,  q11, q2
++        vadd.i16        q4,  q4,  q4
++        vadd.i16        q4,  q4,  q6            @ 2q3 + 3q2 + q1 + q0 + p0
++        vrshr.u16       q6,  q6,  #2
++        vrshr.u16       q7,  q7,  #3
++        vrshr.u16       q4,  q4,  #3
++        vbit            q2,  q4,  q15           @ q2
++        vadd.i16        q4,  q1,  q1
++        vadd.i16        q4,  q4,  q0
++        vadd.i16        q4,  q4,  q9            @ 2q1 + q0 + p1
++        vrshr.u16       q4,  q4,  #2
++        vbif            q4,  q0,  q12
++        vbit            q4,  q7,  q15           @ q0
++        vbif            q6,  q1,  q15           @ q1
++.endm
++
++@ Normal chroma filter on 8 lanes.
++@ in:  q9 p1, q8 p0, q0 q0, q1 q1, q12 tc (s16, final)
++@ out: q8 p0, q0 q0; keeps q4-q7 and q10
++.macro  chroma_filter_10
++        vdup.16         q11, r2                 @ alpha
++        vabd.u16        q13, q8,  q0            @ abs(p0 - q0)
++        vabd.u16        q14, q9,  q8            @ abs(p1 - p0)
++        vabd.u16        q15, q1,  q0            @ abs(q1 - q0)
++        vclt.u16        q13, q13, q11
++        vdup.16         q11, r3                 @ beta
++        vclt.u16        q14, q14, q11
++        vclt.u16        q15, q15, q11
++        vand            q13, q13, q14
++        vcgt.s16        q14, q12, #0
++        vand            q13, q13, q15
++        vand            q13, q13, q14
++        vsub.i16        q2,  q0,  q8
++        vshl.i16        q2,  q2,  #2
++        vsub.i16        q3,  q9,  q1
++        vadd.i16        q2,  q2,  q3
++        vrshr.s16       q2,  q2,  #3            @ delta
++        vand            q12, q12, q13
++        vneg.s16        q3,  q12
++        vmin.s16        q2,  q2,  q12
++        vmax.s16        q2,  q2,  q3
++        vadd.i16        q8,  q8,  q2
++        vsub.i16        q0,  q0,  q2
++        vmov.i16        q14, #0
++        vmvn.i16        q15, #0xfc00            @ 1023
++        vmax.s16        q8,  q8,  q14
++        vmax.s16        q0,  q0,  q14
++        vmin.s16        q8,  q8,  q15
++        vmin.s16        q0,  q0,  q15
++.endm
++
++@ Strong chroma filter on 8 lanes.
++@ in:  q9 p1, q8 p0, q0 q0, q1 q1
++@ out: q8 p0, q0 q0; keeps q4-q7 and q10
++.macro  chroma_intra_filter_10
++        vdup.16         q11, r2                 @ alpha
++        vabd.u16        q13, q8,  q0
++        vabd.u16        q14, q9,  q8
++        vabd.u16        q15, q1,  q0
++        vclt.u16        q13, q13, q11
++        vdup.16         q11, r3                 @ beta
++        vclt.u16        q14, q14, q11
++        vclt.u16        q15, q15, q11
++        vand            q13, q13, q14
++        vand            q13, q13, q15
++        vadd.i16        q2,  q9,  q9
++        vadd.i16        q3,  q1,  q1
++        vadd.i16        q2,  q2,  q8
++        vadd.i16        q3,  q3,  q0
++        vadd.i16        q2,  q2,  q1            @ 2p1 + p0 + q1
++        vadd.i16        q3,  q3,  q9            @ 2q1 + q0 + p1
++        vrshr.u16       q2,  q2,  #2
++        vrshr.u16       q3,  q3,  #2
++        vbit            q8,  q2,  q13
++        vbit            q0,  q3,  q13
++.endm
++
++@ ---------------------------------------------------------------- luma
++
++function ff_h264_v_loop_filter_luma_neon_10, export=1
++        lf_start_10     d26, q13
++        vshl.i16        d26, d26, #2
++        vpush           {d8-d15}
++        push            {r4, r5}
++        mov             r5,  #2
++1:
++        sub             r4,  r0,  r1,  lsl #1
++        sub             r4,  r4,  r1
++        vld1.16         {q10}, [r4], r1
++        vld1.16         {q9},  [r4], r1
++        vld1.16         {q8},  [r4], r1
++        vld1.16         {q0},  [r4], r1
++        vld1.16         {q1},  [r4], r1
++        vld1.16         {q2},  [r4]
++        vdup.16         d24, d26[0]
++        vdup.16         d25, d26[1]
++
++        luma_filter_10
++
++        sub             r4,  r0,  r1,  lsl #1
++        vst1.16         {q4},  [r4], r1
++        vst1.16         {q8},  [r4], r1
++        vst1.16         {q0},  [r4], r1
++        vst1.16         {q5},  [r4]
++        vext.16         d26, d26, d26, #2
++        add             r0,  r0,  #16
++        subs            r5,  r5,  #1
++        bne             1b
++        pop             {r4, r5}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++@ 8 rows from r0 (= pix - 8 bytes), tc0 in q12.
++.macro  luma_h_8rows_10
++        mov             r4,  r0
++        vld1.16         {q3},  [r4], r1
++        vld1.16         {q10}, [r4], r1
++        vld1.16         {q9},  [r4], r1
++        vld1.16         {q8},  [r4], r1
++        vld1.16         {q0},  [r4], r1
++        vld1.16         {q1},  [r4], r1
++        vld1.16         {q2},  [r4], r1
++        vld1.16         {q11}, [r4]
++        transpose_luma_in
++
++        luma_filter_10
++
++        transpose_4x8_16 q4, q8, q0, q5
++        add             r4,  r0,  #4
++        vst1.16         {d8},  [r4], r1
++        vst1.16         {d16}, [r4], r1
++        vst1.16         {d0},  [r4], r1
++        vst1.16         {d10}, [r4], r1
++        vst1.16         {d9},  [r4], r1
++        vst1.16         {d17}, [r4], r1
++        vst1.16         {d1},  [r4], r1
++        vst1.16         {d11}, [r4]
++.endm
++
++function ff_h264_h_loop_filter_luma_neon_10, export=1
++        lf_start_10     d26, q13
++        vshl.i16        d26, d26, #2
++        vpush           {d8-d15}
++        push            {r4, r5}
++        sub             r0,  r0,  #8
++        mov             r5,  #2
++1:
++        vdup.16         d24, d26[0]
++        vdup.16         d25, d26[1]
++        luma_h_8rows_10
++        vext.16         d26, d26, d26, #2
++        add             r0,  r0,  r1,  lsl #3
++        subs            r5,  r5,  #1
++        bne             1b
++        pop             {r4, r5}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++@ 8 rows, each tc0 for 2 of them.
++function ff_h264_h_loop_filter_luma_mbaff_neon_10, export=1
++        lf_start_10     d26, q13
++        vshl.i16        d26, d26, #2
++        vpush           {d8-d15}
++        push            {r4}
++        sub             r0,  r0,  #8
++        vmov            d24, d26
++        vmov            d25, d26
++        vzip.16         d24, d25
++        luma_h_8rows_10
++        pop             {r4}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++function ff_h264_v_loop_filter_luma_intra_neon_10, export=1
++        lf_start_intra_10
++        vpush           {d8-d15}
++        push            {r4, r5}
++        mov             r5,  #2
++1:
++        sub             r4,  r0,  r1,  lsl #2
++        vld1.16         {q3},  [r4], r1
++        vld1.16         {q10}, [r4], r1
++        vld1.16         {q9},  [r4], r1
++        vld1.16         {q8},  [r4], r1
++        vld1.16         {q0},  [r4], r1
++        vld1.16         {q1},  [r4], r1
++        vld1.16         {q2},  [r4], r1
++        vld1.16         {q11}, [r4]
++
++        luma_intra_filter_10
++
++        sub             r4,  r0,  r1,  lsl #1
++        sub             r4,  r4,  r1
++        vst1.16         {q10}, [r4], r1
++        vst1.16         {q5},  [r4], r1
++        vst1.16         {q13}, [r4], r1
++        vst1.16         {q4},  [r4], r1
++        vst1.16         {q6},  [r4], r1
++        vst1.16         {q2},  [r4]
++        add             r0,  r0,  #16
++        subs            r5,  r5,  #1
++        bne             1b
++        pop             {r4, r5}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++@ 8 rows from r0 (= pix - 8 bytes).
++.macro  luma_intra_h_8rows_10
++        mov             r4,  r0
++        vld1.16         {q3},  [r4], r1
++        vld1.16         {q10}, [r4], r1
++        vld1.16         {q9},  [r4], r1
++        vld1.16         {q8},  [r4], r1
++        vld1.16         {q0},  [r4], r1
++        vld1.16         {q1},  [r4], r1
++        vld1.16         {q2},  [r4], r1
++        vld1.16         {q11}, [r4]
++        transpose_luma_in
++
++        luma_intra_filter_10
++
++        @ columns q3, q10, q5, q13, q4, q6, q2, q11 -> rows
++        vtrn.16         q3,  q10
++        vtrn.16         q5,  q13
++        vtrn.16         q4,  q6
++        vtrn.16         q2,  q11
++        vtrn.32         q3,  q5
++        vtrn.32         q10, q13
++        vtrn.32         q4,  q2
++        vtrn.32         q6,  q11
++        vswp            d7,  d8
++        vswp            d21, d12
++        vswp            d11, d4
++        vswp            d27, d22
++        mov             r4,  r0
++        vst1.16         {q3},  [r4], r1
++        vst1.16         {q10}, [r4], r1
++        vst1.16         {q5},  [r4], r1
++        vst1.16         {q13}, [r4], r1
++        vst1.16         {q4},  [r4], r1
++        vst1.16         {q6},  [r4], r1
++        vst1.16         {q2},  [r4], r1
++        vst1.16         {q11}, [r4]
++.endm
++
++function ff_h264_h_loop_filter_luma_intra_neon_10, export=1
++        lf_start_intra_10
++        vpush           {d8-d15}
++        push            {r4, r5}
++        sub             r0,  r0,  #8
++        mov             r5,  #2
++1:
++        luma_intra_h_8rows_10
++        add             r0,  r0,  r1,  lsl #3
++        subs            r5,  r5,  #1
++        bne             1b
++        pop             {r4, r5}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++function ff_h264_h_loop_filter_luma_mbaff_intra_neon_10, export=1
++        lf_start_intra_10
++        vpush           {d8-d15}
++        push            {r4}
++        sub             r0,  r0,  #8
++        luma_intra_h_8rows_10
++        pop             {r4}
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++@ -------------------------------------------------------------- chroma
++
++@ tc0 in d20 -> tc = (tc0 - 1) * 4 + 1, as h264dsp_template.c
++.macro  chroma_tc_10
++        vmov.i16        d21, #1
++        vsub.i16        d20, d20, d21
++        vshl.i16        d20, d20, #2
++        vadd.i16        d20, d20, d21
++.endm
++
++function ff_h264_v_loop_filter_chroma_neon_10, export=1
++        lf_start_10     d20, q10
++        chroma_tc_10
++        vmov            d24, d20
++        vmov            d25, d20
++        vzip.16         d24, d25
++        sub             r12, r0,  r1,  lsl #1
++        vld1.16         {q9},  [r12], r1
++        vld1.16         {q8},  [r12], r1
++        vld1.16         {q0},  [r12], r1
++        vld1.16         {q1},  [r12]
++
++        chroma_filter_10
++
++        sub             r12, r0,  r1
++        vst1.16         {q8},  [r12], r1
++        vst1.16         {q0},  [r12]
++        bx              lr
++endfunc
++
++@ 8 rows from r0 (= pix - 4 bytes), tc in q12, \filter.
++.macro  chroma_h_8rows_10 filter
++        mov             r12, r0
++        vld1.16         {d18}, [r12], r1
++        vld1.16         {d16}, [r12], r1
++        vld1.16         {d0},  [r12], r1
++        vld1.16         {d2},  [r12], r1
++        vld1.16         {d19}, [r12], r1
++        vld1.16         {d17}, [r12], r1
++        vld1.16         {d1},  [r12], r1
++        vld1.16         {d3},  [r12]
++        transpose_4x8_16 q9, q8, q0, q1
++
++        \filter
++
++        transpose_4x8_16 q9, q8, q0, q1
++        mov             r12, r0
++        vst1.16         {d18}, [r12], r1
++        vst1.16         {d16}, [r12], r1
++        vst1.16         {d0},  [r12], r1
++        vst1.16         {d2},  [r12], r1
++        vst1.16         {d19}, [r12], r1
++        vst1.16         {d17}, [r12], r1
++        vst1.16         {d1},  [r12], r1
++        vst1.16         {d3},  [r12]
++.endm
++
++function ff_h264_h_loop_filter_chroma_neon_10, export=1
++        lf_start_10     d20, q10
++        chroma_tc_10
++        vmov            d24, d20
++        vmov            d25, d20
++        vzip.16         d24, d25
++        sub             r0,  r0,  #4
++        chroma_h_8rows_10 chroma_filter_10
++        bx              lr
++endfunc
++
++@ 16 rows, each tc0 for 4 of them.
++function ff_h264_h_loop_filter_chroma422_neon_10, export=1
++        lf_start_10     d20, q10
++        chroma_tc_10
++        sub             r0,  r0,  #4
++        vdup.16         d24, d20[0]
++        vdup.16         d25, d20[1]
++        chroma_h_8rows_10 chroma_filter_10
++        add             r0,  r0,  r1,  lsl #3
++        vdup.16         d24, d20[2]
++        vdup.16         d25, d20[3]
++        chroma_h_8rows_10 chroma_filter_10
++        bx              lr
++endfunc
++
++function ff_h264_v_loop_filter_chroma_intra_neon_10, export=1
++        lf_start_intra_10
++        sub             r12, r0,  r1,  lsl #1
++        vld1.16         {q9},  [r12], r1
++        vld1.16         {q8},  [r12], r1
++        vld1.16         {q0},  [r12], r1
++        vld1.16         {q1},  [r12]
++
++        chroma_intra_filter_10
++
++        sub             r12, r0,  r1
++        vst1.16         {q8},  [r12], r1
++        vst1.16         {q0},  [r12]
++        bx              lr
++endfunc
++
++function ff_h264_h_loop_filter_chroma_intra_neon_10, export=1
++        lf_start_intra_10
++        sub             r0,  r0,  #4
++        chroma_h_8rows_10 chroma_intra_filter_10
++        bx              lr
++endfunc
++
++function ff_h264_h_loop_filter_chroma422_intra_neon_10, export=1
++        lf_start_intra_10
++        sub             r0,  r0,  #4
++        chroma_h_8rows_10 chroma_intra_filter_10
++        add             r0,  r0,  r1,  lsl #3
++        chroma_h_8rows_10 chroma_intra_filter_10
++        bx              lr
++endfunc
+diff --git a/libavcodec/arm/h264dsp_init_arm.c b/libavcodec/arm/h264dsp_init_arm.c
+index 80c2620..27ac38f 100644
+--- a/libavcodec/arm/h264dsp_init_arm.c
++++ b/libavcodec/arm/h264dsp_init_arm.c
+@@ -36,6 +36,21 @@ void ff_h264_h_loop_filter_chroma_neon(uint8_t *pix, ptrdiff_t stride, int alpha
+ void ff_h264_h_loop_filter_chroma422_neon(uint8_t *pix, ptrdiff_t stride, int alpha,
+                                           int beta, int8_t *tc0);
+ 
++#define LF10(name) void ff_h264_##name##_neon_10(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0);
++#define LF10_INTRA(name) void ff_h264_##name##_neon_10(uint8_t *pix, ptrdiff_t stride, int alpha, int beta);
++LF10(v_loop_filter_luma)
++LF10(h_loop_filter_luma)
++LF10(h_loop_filter_luma_mbaff)
++LF10_INTRA(v_loop_filter_luma_intra)
++LF10_INTRA(h_loop_filter_luma_intra)
++LF10_INTRA(h_loop_filter_luma_mbaff_intra)
++LF10(v_loop_filter_chroma)
++LF10(h_loop_filter_chroma)
++LF10(h_loop_filter_chroma422)
++LF10_INTRA(v_loop_filter_chroma_intra)
++LF10_INTRA(h_loop_filter_chroma_intra)
++LF10_INTRA(h_loop_filter_chroma422_intra)
++
+ void ff_weight_h264_pixels_16_neon(uint8_t *dst, ptrdiff_t stride, int height,
+                                    int log2_den, int weight, int offset);
+ void ff_weight_h264_pixels_8_neon(uint8_t *dst, ptrdiff_t stride, int height,
+@@ -102,6 +117,24 @@ static av_cold void h264dsp_init_neon(H264DSPContext *c, const int bit_depth,
+         c->idct8_add       = ff_h264_idct8_add_neon;
+         c->idct8_dc_add    = ff_h264_idct8_dc_add_neon;
+         c->idct8_add4      = ff_h264_idct8_add4_neon;
++    } else if (bit_depth == 10) {
++        c->v_loop_filter_luma             = ff_h264_v_loop_filter_luma_neon_10;
++        c->h_loop_filter_luma             = ff_h264_h_loop_filter_luma_neon_10;
++        c->h_loop_filter_luma_mbaff       = ff_h264_h_loop_filter_luma_mbaff_neon_10;
++        c->v_loop_filter_luma_intra       = ff_h264_v_loop_filter_luma_intra_neon_10;
++        c->h_loop_filter_luma_intra       = ff_h264_h_loop_filter_luma_intra_neon_10;
++        c->h_loop_filter_luma_mbaff_intra = ff_h264_h_loop_filter_luma_mbaff_intra_neon_10;
++        c->v_loop_filter_chroma           = ff_h264_v_loop_filter_chroma_neon_10;
++        c->v_loop_filter_chroma_intra     = ff_h264_v_loop_filter_chroma_intra_neon_10;
++        if (chroma_format_idc <= 1) {
++            c->h_loop_filter_chroma       = ff_h264_h_loop_filter_chroma_neon_10;
++            c->h_loop_filter_chroma_intra = ff_h264_h_loop_filter_chroma_intra_neon_10;
++        } else {
++            c->h_loop_filter_chroma             = ff_h264_h_loop_filter_chroma422_neon_10;
++            c->h_loop_filter_chroma_mbaff       = ff_h264_h_loop_filter_chroma_neon_10;
++            c->h_loop_filter_chroma_intra       = ff_h264_h_loop_filter_chroma422_intra_neon_10;
++            c->h_loop_filter_chroma_mbaff_intra = ff_h264_h_loop_filter_chroma_intra_neon_10;
++        }
+     }
+ #endif // HAVE_NEON
+ }
 diff --git a/libavcodec/arm/h264qpel10_neon.S b/libavcodec/arm/h264qpel10_neon.S
 new file mode 100755
 index 0000000..6176197

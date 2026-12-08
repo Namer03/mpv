@@ -193,8 +193,18 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_ADVANCED_CONTROL, int, 0))
         ctx->advanced_control = true;
 
+    // MPV_RENDER_RENDERER=gpu: skip the gpu-next backends (the renderer the
+    // Nuvio Tizen app was built and tested with). Old GLES drivers (Tizen TVs)
+    // may also fail libplacebo's init: then the gpu renderer is tried instead
+    // of giving up.
+    const char *renderer_env = getenv("MPV_RENDER_RENDERER");
+    bool only_gpu = renderer_env && !strcmp(renderer_env, "gpu");
     int err = MPV_ERROR_NOT_IMPLEMENTED;
     for (int n = 0; render_backends[n]; n++) {
+        bool is_next = render_backends[n] != &render_backend_gpu &&
+                       render_backends[n] != &render_backend_sw;
+        if (only_gpu && is_next)
+            continue;
         ctx->renderer = talloc_zero(NULL, struct render_backend);
         *ctx->renderer = (struct render_backend){
             .global = ctx->global,
@@ -207,6 +217,11 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
         ctx->renderer->fns->destroy(ctx->renderer);
         talloc_free(ctx->renderer->priv);
         TA_FREEP(&ctx->renderer);
+        if (is_next && err != MPV_ERROR_NOT_IMPLEMENTED) {
+            MP_WARN(ctx, "gpu-next render backend failed (error %d), trying gpu\n",
+                    err);
+            continue;
+        }
         if (err != MPV_ERROR_NOT_IMPLEMENTED)
             break;
     }

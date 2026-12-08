@@ -1455,6 +1455,23 @@ static int decode_frame(struct mp_filter *vd)
 
     mp_codec_info_from_av(avctx, ctx->codec);
 
+    // Nuvio, Tizen (MPV_NV_HI10_NODEBLOCK=1): 10-bit H.264 decoded on the CPU
+    // has no NEON in FFmpeg on 32-bit Arm, and four cores could not keep up
+    // (S95C, 2026-12-08: 10-14 fps in busy scenes). The bit depth is known
+    // only from the first picture; the H.264 decoder reads skip_loop_filter
+    // per slice, and frame threads take it with each packet, so deblocking
+    // goes off from here on. Other codecs and 8-bit H.264 are untouched.
+    if (!ctx->use_hwdec && avctx->codec_id == AV_CODEC_ID_H264 &&
+        avctx->skip_loop_filter != AVDISCARD_ALL)
+    {
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(ctx->pic->format);
+        const char *e = d && d->comp[0].depth > 8 ? getenv("MPV_NV_HI10_NODEBLOCK") : NULL;
+        if (e && !strcmp(e, "1")) {
+            avctx->skip_loop_filter = AVDISCARD_ALL;
+            MP_INFO(vd, "10-bit H.264 on the CPU: deblocking off (Hi10P)\n");
+        }
+    }
+
     // If something was decoded successfully, it must return a frame with valid
     // data.
     mp_assert(ctx->pic->buf[0]);

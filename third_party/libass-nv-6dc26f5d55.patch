@@ -1,26 +1,3 @@
-From 933404c558f3d8e5a361a1ac4d2181b90c353985 Mon Sep 17 00:00:00 2001
-From: Namer03 <namer03ira@gmail.com>
-Date: Mon, 7 Dec 2026 10:17:27 -0800
-Subject: [PATCH] libass-nv on mpvNova-libass (hybrid.patch)
-
----
- checkasm/checkasm.c            |   4 +
- libass/arm/neon32.c            | 773 +++++++++++++++++++++++++++++++++
- libass/arm/neon32_rasterizer.h | 242 +++++++++++
- libass/ass.h                   |  97 +++++
- libass/ass_bitmap_engine.c     |  35 ++
- libass/ass_bitmap_engine.h     |  12 +
- libass/ass_cache.h             |   1 +
- libass/ass_cache_template.h    |   1 +
- libass/ass_render.c            | 206 +++++++--
- libass/ass_render.h            |  14 +
- libass/ass_render_api.c        | 118 +++++
- libass/ass_types.h             |   7 +
- libass/ass_utils.c             |  32 +-
- 13 files changed, 1492 insertions(+), 50 deletions(-)
- create mode 100644 libass/arm/neon32.c
- create mode 100644 libass/arm/neon32_rasterizer.h
-
 diff --git a/checkasm/checkasm.c b/checkasm/checkasm.c
 index c42f8f5..d16b077 100644
 --- a/checkasm/checkasm.c
@@ -1063,11 +1040,76 @@ index 0000000..fb245ee
 +#undef FULL_VALUE
 +#undef RESCALE_AB
 +#undef RESCALE_C
+diff --git a/libass/ass.c b/libass/ass.c
+index 5e28747..d032c4f 100644
+--- a/libass/ass.c
++++ b/libass/ass.c
+@@ -71,16 +71,6 @@ void ass_free_track(ASS_Track *track)
+     if (!track)
+         return;
+ 
+-    if (track->parser_priv) {
+-        free(track->parser_priv->read_order_bitmap);
+-        free(track->parser_priv->fontname);
+-        free(track->parser_priv->fontdata);
+-        free(track->parser_priv->event_fmt_fields);
+-        free(track->parser_priv->block_min_start);
+-        free(track->parser_priv->block_max_end);
+-        free(track->parser_priv);
+-        track->parser_priv = NULL;
+-    }
+     free(track->style_format);
+     free(track->event_format);
+     free(track->Language);
+@@ -94,6 +84,16 @@ void ass_free_track(ASS_Track *track)
+             ass_free_event(track, i);
+     }
+     free(track->events);
++    if (track->parser_priv) {
++        free(track->parser_priv->read_order_bitmap);
++        free(track->parser_priv->fontname);
++        free(track->parser_priv->fontdata);
++        free(track->parser_priv->event_fmt_fields);
++        free(track->parser_priv->block_min_start);
++        free(track->parser_priv->block_max_end);
++        free(track->parser_priv);
++        track->parser_priv = NULL;
++    }
+     free(track->name);
+     free(track);
+ }
 diff --git a/libass/ass.h b/libass/ass.h
-index 851ca7c..39b6f70 100644
+index 851ca7c..d448cce 100644
 --- a/libass/ass.h
 +++ b/libass/ass.h
-@@ -848,6 +848,103 @@ void *ass_malloc(size_t size);
+@@ -228,6 +228,7 @@ typedef enum {
+     ASS_FONTPROVIDER_CORETEXT,
+     ASS_FONTPROVIDER_FONTCONFIG,
+     ASS_FONTPROVIDER_DIRECTWRITE,
++    ASS_FONTPROVIDER_ANDROID,
+ } ASS_DefaultFontProvider;
+ 
+ typedef enum {
+@@ -606,6 +607,18 @@ int ass_fonts_update(ASS_Renderer *priv);
+ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
+                           int bitmap_max_size);
+ 
++/**
++ * \brief Stateless mode (KhooLy): the renderer keeps its per-event state
++ * (collision positions, plateau hints) to itself instead of in the track's
++ * events, and forgets collision positions on every frame, so several
++ * renderers can render frames of one track on their own threads, out of
++ * order. ass_frame_history_dependent() tells whether the last frame placed
++ * an event against another one that shared the screen (then it may differ
++ * from a frame rendered in order).
++ */
++void ass_set_stateless(ASS_Renderer *priv, int stateless);
++int ass_frame_history_dependent(ASS_Renderer *priv);
++
+ /**
+  * \brief Render a frame, producing a list of ASS_Image.
+  * \param priv renderer handle
+@@ -848,6 +861,103 @@ void *ass_malloc(size_t size);
   */
  void ass_free(void *ptr);
  
@@ -1171,6 +1213,257 @@ index 851ca7c..39b6f70 100644
  #undef ASS_DEPRECATED
  #undef ASS_DEPRECATED_ENUM
  
+diff --git a/libass/ass_android.c b/libass/ass_android.c
+new file mode 100644
+index 0000000..ab9c9f7
+--- /dev/null
++++ b/libass/ass_android.c
+@@ -0,0 +1,224 @@
++#include "config.h"
++#include "ass_compat.h"
++
++#include <dlfcn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ass_android.h"
++#include "ass_utils.h"
++
++#define FALLBACK_PREFIX "android-fallback:"
++
++typedef struct AFontMatcher AFontMatcher;
++typedef struct AFont AFont;
++
++struct android_api {
++    AFontMatcher *(*matcher_create)(void);
++    void (*matcher_destroy)(AFontMatcher *);
++    void (*matcher_set_style)(AFontMatcher *, uint16_t, bool);
++    AFont *(*matcher_match)(const AFontMatcher *, const char *,
++                            const uint16_t *, uint32_t, uint32_t *);
++    const char *(*font_path)(const AFont *);
++    size_t (*font_index)(const AFont *);
++    uint16_t (*font_weight)(const AFont *);
++    bool (*font_italic)(const AFont *);
++    void (*font_close)(AFont *);
++};
++
++typedef struct {
++    struct android_api api;
++    FT_Library ftlib;
++    char **added;
++    size_t num_added;
++} ProviderPrivate;
++
++typedef struct {
++    FT_Library ftlib;
++    char *path;
++    int index;
++    FT_Face face;
++    bool failed;
++} FontPrivate;
++
++static bool load_api(struct android_api *api)
++{
++    api->matcher_create = dlsym(RTLD_DEFAULT, "AFontMatcher_create");
++    api->matcher_destroy = dlsym(RTLD_DEFAULT, "AFontMatcher_destroy");
++    api->matcher_set_style = dlsym(RTLD_DEFAULT, "AFontMatcher_setStyle");
++    api->matcher_match = dlsym(RTLD_DEFAULT, "AFontMatcher_match");
++    api->font_path = dlsym(RTLD_DEFAULT, "AFont_getFontFilePath");
++    api->font_index = dlsym(RTLD_DEFAULT, "AFont_getCollectionIndex");
++    api->font_weight = dlsym(RTLD_DEFAULT, "AFont_getWeight");
++    api->font_italic = dlsym(RTLD_DEFAULT, "AFont_isItalic");
++    api->font_close = dlsym(RTLD_DEFAULT, "AFont_close");
++    return api->matcher_create && api->matcher_destroy &&
++           api->matcher_set_style && api->matcher_match && api->font_path &&
++           api->font_index && api->font_weight && api->font_italic &&
++           api->font_close;
++}
++
++static AFont *match(ProviderPrivate *p, const char *family, uint32_t code,
++                    int weight, bool italic)
++{
++    uint16_t text[2];
++    uint32_t len = 1;
++    if (code >= 0x10000) {
++        code -= 0x10000;
++        text[0] = 0xD800 + (code >> 10);
++        text[1] = 0xDC00 + (code & 0x3FF);
++        len = 2;
++    } else {
++        text[0] = code ? code : 'a';
++    }
++    AFontMatcher *m = p->api.matcher_create();
++    if (!m)
++        return NULL;
++    p->api.matcher_set_style(m, weight, italic);
++    AFont *font = p->api.matcher_match(m, family, text, len, NULL);
++    p->api.matcher_destroy(m);
++    return font;
++}
++
++static bool check_glyph(void *data, uint32_t code)
++{
++    FontPrivate *f = data;
++    if (!code)
++        return true;
++    if (!f->face && !f->failed)
++        f->failed = FT_New_Face(f->ftlib, f->path, f->index, &f->face) != 0;
++    return f->face && FT_Get_Char_Index(f->face, code);
++}
++
++static void destroy_font(void *data)
++{
++    FontPrivate *f = data;
++    if (f->face)
++        FT_Done_Face(f->face);
++    free(f->path);
++    free(f);
++}
++
++static void destroy_provider(void *data)
++{
++    ProviderPrivate *p = data;
++    for (size_t n = 0; n < p->num_added; n++)
++        free(p->added[n]);
++    free(p->added);
++    free(p);
++}
++
++static bool mark_added(ProviderPrivate *p, const char *key)
++{
++    for (size_t n = 0; n < p->num_added; n++) {
++        if (!strcmp(p->added[n], key))
++            return false;
++    }
++    char **added = realloc(p->added, (p->num_added + 1) * sizeof(*added));
++    if (!added)
++        return false;
++    p->added = added;
++    p->added[p->num_added] = strdup(key);
++    if (!p->added[p->num_added])
++        return false;
++    p->num_added++;
++    return true;
++}
++
++static void add_font(ProviderPrivate *p, ASS_FontProvider *provider,
++                     AFont *font, char *name)
++{
++    const char *path = p->api.font_path(font);
++    int index = p->api.font_index(font);
++    char key[1024];
++    snprintf(key, sizeof(key), "%s\n%s\n%d", name, path, index);
++    if (!path || !mark_added(p, key))
++        return;
++
++    FontPrivate *f = calloc(1, sizeof(*f));
++    if (!f)
++        return;
++    f->ftlib = p->ftlib;
++    f->path = strdup(path);
++    f->index = index;
++    if (!f->path) {
++        free(f);
++        return;
++    }
++
++    ASS_FontProviderMetaData meta = {
++        .families = &name,
++        .n_family = 1,
++        .fullnames = &name,
++        .n_fullname = 1,
++        .extended_family = name,
++        .weight = p->api.font_weight(font),
++        .style_flags = p->api.font_italic(font) ? FT_STYLE_FLAG_ITALIC : 0,
++    };
++    if (!ass_font_provider_add_font(provider, &meta, f->path, index, f))
++        destroy_font(f);
++}
++
++static void match_fonts(void *priv, ASS_Library *lib,
++                        ASS_FontProvider *provider, char *name)
++{
++    ProviderPrivate *p = priv;
++    uint32_t code = 0;
++    const char *family = name;
++    if (!strncmp(name, FALLBACK_PREFIX, strlen(FALLBACK_PREFIX))) {
++        char *end;
++        code = strtoul(name + strlen(FALLBACK_PREFIX), &end, 16);
++        family = *end == ':' ? end + 1 : "sans-serif";
++    }
++    static const int styles[][2] = {{400, 0}, {700, 0}, {400, 1}, {700, 1}};
++    for (int n = 0; n < 4; n++) {
++        AFont *font = match(p, family, code, styles[n][0], styles[n][1]);
++        if (!font)
++            continue;
++        add_font(p, provider, font, name);
++        p->api.font_close(font);
++    }
++}
++
++static char *get_fallback(void *priv, ASS_Library *lib, const char *family,
++                          uint32_t code)
++{
++    ProviderPrivate *p = priv;
++    AFont *font = match(p, family, code, 400, false);
++    if (!font)
++        return NULL;
++    p->api.font_close(font);
++    size_t size = strlen(FALLBACK_PREFIX) + strlen(family) + 16;
++    char *res = malloc(size);
++    if (res)
++        snprintf(res, size, FALLBACK_PREFIX "%x:%s", (unsigned)code, family);
++    return res;
++}
++
++static ASS_FontProviderFuncs android_funcs = {
++    .check_glyph = check_glyph,
++    .destroy_font = destroy_font,
++    .destroy_provider = destroy_provider,
++    .match_fonts = match_fonts,
++    .get_fallback = get_fallback,
++};
++
++ASS_FontProvider *
++ass_android_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
++                         const char *config, FT_Library ftlib)
++{
++    ProviderPrivate *p = calloc(1, sizeof(*p));
++    if (!p)
++        return NULL;
++    if (!load_api(&p->api)) {
++        free(p);
++        return NULL;
++    }
++    p->ftlib = ftlib;
++    ASS_FontProvider *provider =
++        ass_font_provider_new(selector, &android_funcs, p);
++    if (!provider)
++        free(p);
++    return provider;
++}
+diff --git a/libass/ass_android.h b/libass/ass_android.h
+new file mode 100644
+index 0000000..ac7f22a
+--- /dev/null
++++ b/libass/ass_android.h
+@@ -0,0 +1,15 @@
++#ifndef ASS_ANDROID_H
++#define ASS_ANDROID_H
++
++#include "ass_types.h"
++#include "ass_fontselect.h"
++
++#ifdef __ANDROID__
++
++ASS_FontProvider *
++ass_android_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
++                         const char *config, FT_Library ftlib);
++
++#endif
++
++#endif
 diff --git a/libass/ass_bitmap_engine.c b/libass/ass_bitmap_engine.c
 index 0ad8f81..41e7b1e 100644
 --- a/libass/ass_bitmap_engine.c
@@ -1265,32 +1558,182 @@ index 6a71267..99d23ed 100644
  #endif
      ASS_CPU_FLAG_ALL           = 0x0FFF,
      ASS_FLAG_LARGE_TILES       = 0x1000,
+diff --git a/libass/ass_cache.c b/libass/ass_cache.c
+index da18226..8f7172e 100644
+--- a/libass/ass_cache.c
++++ b/libass/ass_cache.c
+@@ -76,7 +76,7 @@ ASS_STATIC_ASSERT(offsetof(GlyphHashKey, flags) + sizeof(unsigned) ==
+                   sizeof(double) + sizeof(ASS_Font *) + 4 * sizeof(int) + sizeof(unsigned),
+                   glyph_hash_key_no_padding);
+ ASS_STATIC_ASSERT(offsetof(EventHashKey, margin_v) + sizeof(int) ==
+-                  2 * sizeof(long long) + sizeof(uint32_t) + 4 * sizeof(int),
++                  2 * sizeof(long long) + sizeof(uint32_t) + 5 * sizeof(int),
+                   event_hash_key_no_padding);
+ 
+ static ass_hashcode bitmap_hash(void *buf, ass_hashcode hval)
 diff --git a/libass/ass_cache.h b/libass/ass_cache.h
-index 076621a..cbab627 100644
+index 44d29a2..2cd355a 100644
 --- a/libass/ass_cache.h
 +++ b/libass/ass_cache.h
-@@ -34,6 +34,7 @@ typedef struct composite_hash_value {
-     Bitmap bm, bm_o, bm_s;
+@@ -35,6 +35,7 @@ typedef struct composite_hash_value {
      struct composite_hash_value *base;
-     bool bm_shared, bm_o_shared;
+     uint64_t id;
+     bool bm_shared, bm_o_shared, bm_s_shared;
 +    uint64_t nv_serial;   // Nuvio: unique per built composite (ass_nv_image_id)
  } CompositeHashValue;
  
  typedef struct {
 diff --git a/libass/ass_cache_template.h b/libass/ass_cache_template.h
-index 612af51..e3523d2 100644
+index dc91e94..59fe441 100644
 --- a/libass/ass_cache_template.h
 +++ b/libass/ass_cache_template.h
-@@ -168,6 +168,7 @@ START(event, event_hash_key)
-     GENERIC(int, margin_v)
-     GENERIC(long long, plateau_from)
+@@ -172,6 +172,7 @@ START(event, event_hash_key)
      GENERIC(long long, plateau_until)
+     GENERIC(uint32_t, look)
+     GENERIC(int, style)
 +    GENERIC(int, nv_sign)   // Nuvio 0004: ASS_Event.nv_sign (1 sign, -1 dialogue, 0 libass's rule)
-     STRING(effect)
-     STRING(text)
- END(EventHashKey)
+     GENERIC(int, margin_l)
+     GENERIC(int, margin_r)
+     GENERIC(int, margin_v)
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index ec566a8..4c382bd 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -43,6 +43,7 @@
+ #include "ass_fontselect.h"
+ #include "ass_fontconfig.h"
+ #include "ass_coretext.h"
++#include "ass_android.h"
+ #include "ass_directwrite.h"
+ #include "ass_font.h"
+ #include "ass_string.h"
+@@ -1140,8 +1141,10 @@ ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts,
+             return NULL;
+         }
+         start = source->embedded_count;
+-    } else if (lib->fonts_dir && lib->fonts_dir[0]) {
++    } else if (lib->fonts_dir && lib->fonts_dir[0] && !lib->fonts_dir_loaded) {
++        // once per library: every renderer (render-ahead threads) gets here
+         load_fonts_from_dir(lib, lib->fonts_dir);
++        lib->fonts_dir_loaded = 1;
+     }
+     for (size_t i = start; i < lib->num_fontdata; i++)
+         process_fontdata(priv, i);
+@@ -1171,6 +1174,9 @@ struct font_constructors font_constructors[] = {
+ #endif
+     },
+ #endif
++#ifdef __ANDROID__
++    { ASS_FONTPROVIDER_ANDROID,         &ass_android_add_provider,      "android"},
++#endif
+ #ifdef CONFIG_FONTCONFIG
+     { ASS_FONTPROVIDER_FONTCONFIG,      &ass_fontconfig_add_provider,   "fontconfig"},
+ #endif
+diff --git a/libass/ass_library.c b/libass/ass_library.c
+index a27aada..881d0a9 100644
+--- a/libass/ass_library.c
++++ b/libass/ass_library.c
+@@ -69,6 +69,7 @@ void ass_set_fonts_dir(ASS_Library *priv, const char *fonts_dir)
+     free(priv->fonts_dir);
+ 
+     priv->fonts_dir = fonts_dir ? strdup(fonts_dir) : 0;
++    priv->fonts_dir_loaded = 0;
+ }
+ 
+ void ass_set_extract_fonts(ASS_Library *priv, int extract)
+@@ -139,6 +140,7 @@ void ass_clear_fonts(ASS_Library *priv)
+     free(priv->fontdata);
+     priv->fontdata = NULL;
+     priv->num_fontdata = 0;
++    priv->fonts_dir_loaded = 0;
+ }
+ 
+ /*
+diff --git a/libass/ass_library.h b/libass/ass_library.h
+index 0a97960..6713870 100644
+--- a/libass/ass_library.h
++++ b/libass/ass_library.h
+@@ -31,6 +31,7 @@ typedef struct {
+ 
+ struct ass_library {
+     char *fonts_dir;
++    int fonts_dir_loaded;   // fonts_dir read into fontdata once per library
+     int extract_fonts;
+     char **style_overrides;
+ 
+diff --git a/libass/ass_parse.c b/libass/ass_parse.c
+index 894ba94..90268d6 100644
+--- a/libass/ass_parse.c
++++ b/libass/ass_parse.c
+@@ -68,9 +68,17 @@ static inline void push_arg(struct arg *args, int *nargs, char *start, char *end
+  * \brief Check if starting part of (*p) matches sample.
+  * If true, shift p to the first symbol after the matching part.
+  */
+-static inline int mystrcmp(char **p, const char *sample)
++#if defined(__GNUC__)
++#define FORCE_INLINE __attribute__((always_inline))
++#else
++#define FORCE_INLINE
++#endif
++
++static inline FORCE_INLINE int mystrcmp(char **p, const char *sample)
+ {
+     char *p2;
++    if (**p != *sample)
++        return 0;
+     for (p2 = *p; *sample != 0 && *p2 == *sample; p2++, sample++)
+         ;
+     if (*sample == 0) {
+@@ -1507,3 +1515,35 @@ int ass_event_has_hard_overrides(char *str)
+     }
+     return 0;
+ }
++
++static bool positioning_tag(char *p)
++{
++    bool move = mystrcmp(&p, "move");
++    if (!move && !mystrcmp(&p, "pos") && !mystrcmp(&p, "org"))
++        return false;
++    while (*p == ' ' || *p == '\t')
++        p++;
++    if (*p++ != '(')
++        return false;
++    int args = 1;
++    for (; *p && *p != ')' && *p != '}' && *p != '\\'; p++)
++        args += *p == ',';
++    return move ? args == 4 || args == 6 : args == 2;
++}
++
++bool ass_event_is_positioned(char *str)
++{
++    while (*str) {
++        if (str[0] == '\\' && (str[1] == '{' || str[1] == '}')) {
++            str += 2;
++        } else if (str[0] == '{' && strchr(str, '}')) {
++            for (str++; *str != '}'; str++) {
++                if (*str == '\\' && positioning_tag(str + 1))
++                    return true;
++            }
++        } else {
++            str++;
++        }
++    }
++    return false;
++}
+diff --git a/libass/ass_parse.h b/libass/ass_parse.h
+index 908e71d..f2560c2 100644
+--- a/libass/ass_parse.h
++++ b/libass/ass_parse.h
+@@ -35,6 +35,7 @@ unsigned ass_get_next_char(RenderContext *state, char **str);
+ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                      bool nested);
+ int ass_event_has_hard_overrides(char *str);
++bool ass_event_is_positioned(char *str);
+ void ass_apply_fade(uint32_t *clr, int fade);
+ 
+ static inline bool ass_effect_is_transition(const char *effect)
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 542e580..58ea1b6 100644
+index 22a3095..7ccf6e2 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
 @@ -128,6 +128,12 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
@@ -1306,8 +1749,16 @@ index 542e580..58ea1b6 100644
  static void render_context_done(RenderContext *state)
  {
      ass_rasterizer_done(&state->rasterizer);
-@@ -270,6 +276,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
-     free(render_priv);
+@@ -274,6 +280,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
+     if (render_priv->ftlibrary)
+         FT_Done_FreeType(render_priv->ftlibrary);
+     free(render_priv->eimg);
++    free(render_priv->stateless_rp);
+ 
+     ass_aligned_free(render_priv->blur_scratch);
+     ass_aligned_free(render_priv->composite_scratch);
+@@ -327,6 +334,13 @@ static inline void release_image_priv(ASS_ImagePriv *priv)
+     }
  }
  
 +// Nuvio: serials for ass_nv_image_id, unique in the process.
@@ -1320,16 +1771,16 @@ index 542e580..58ea1b6 100644
  /**
   * \brief Create a new ASS_Image
   * Parameters are the same as ASS_Image fields.
-@@ -298,6 +311,8 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
-     ass_cache_inc_ref(source);
+@@ -357,6 +371,8 @@ static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
      img->buffer = source ? NULL : bitmap;
      img->ref_count = 0;
+     img->bitmap_id = source ? source->id : next_unique_bitmap_id(render_priv);
 +    img->nv_key = 0;
 +    img->nv_serial = source ? source->nv_serial : nv_serial_next();
  
      return &img->result;
  }
-@@ -310,6 +325,8 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
+@@ -369,6 +385,8 @@ static ASS_Image *clone_image(ASS_Renderer *render_priv, const ASS_Image *img, v
          return NULL;
      clone->result = *img;
      clone->result.next = NULL;
@@ -1338,15 +1789,15 @@ index 542e580..58ea1b6 100644
      clone->source = holder;
      ass_cache_inc_ref(holder);
      clone->buffer = NULL;
-@@ -1134,6 +1151,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
-         priv->buffer = cur->bitmap = nbuffer;
+@@ -1243,6 +1261,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+         priv->bitmap_id = next_unique_bitmap_id(render_priv);
          ass_cache_dec_ref(priv->source);
          priv->source = NULL;
 +        priv->nv_serial = nv_serial_next();   // new pixels
      }
  }
  
-@@ -1141,6 +1159,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+@@ -1250,6 +1269,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
   * \brief Convert TextInfo struct to ASS_Image list
   * Splits glyphs in halves when needed (for \kf karaoke).
   */
@@ -1365,7 +1816,7 @@ index 542e580..58ea1b6 100644
  static ASS_Image *render_text(RenderContext *state)
  {
      ASS_Image *head;
-@@ -1151,33 +1181,39 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1260,33 +1291,39 @@ static ASS_Image *render_text(RenderContext *state)
  
      for (unsigned i = 0; i < n_bitmaps; i++) {
          CombinedBitmapInfo *info = &bitmaps[i];
@@ -1408,7 +1859,7 @@ index 542e580..58ea1b6 100644
  
          if ((info->effect_type == EF_KARAOKE)
                  || (info->effect_type == EF_KARAOKE_KO)) {
-@@ -1202,6 +1238,7 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1311,6 +1348,7 @@ static ASS_Image *render_text(RenderContext *state)
                  render_glyph(state, info->bm, info->x, info->y, info->c[0],
                               0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
          }
@@ -1416,7 +1867,7 @@ index 542e580..58ea1b6 100644
      }
  
      *tail = 0;
-@@ -1254,7 +1291,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
+@@ -1363,7 +1401,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
      *new = *rstyle;
  
      state->apply_font_scale =
@@ -1425,10 +1876,28 @@ index 542e580..58ea1b6 100644
  
      // On positioned events, do not apply most overrides.
      if (explicit)
-@@ -1494,6 +1531,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
+@@ -1546,6 +1584,8 @@ void ass_reset_render_context(RenderContext *state, ASS_Style *style)
+     state->font_encoding = style->Encoding;
+ }
+ 
++static ASS_RenderPriv *event_slot(ASS_Renderer *priv, ASS_Event *event, bool create);
++
+ /**
+  * \brief Start new event. Reset state.
+  */
+@@ -1606,7 +1646,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
+     if (state->evt_type != EVENT_NORMAL) {
+         state->explicit = 1;
+     } else {
+-        ASS_RenderPriv *known = event->render_priv;
++        ASS_RenderPriv *known = event_slot(state->renderer, event, false);
+         if (known && known->hard_overrides_text == event->Text) {
+             state->explicit = known->has_hard_overrides;
+         } else {
+@@ -1618,6 +1658,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
+             state->explicit = hard;
+         }
      }
-     state->explicit = state->evt_type != EVENT_NORMAL ||
-                       ass_event_has_hard_overrides(event->Text);
 +    /* Nuvio 0004: a sign for the app's dialogue settings (opacity, size,
 +     * skip): app says sign (> 0), else libass's rule unless app says dialogue (-1). */
 +    state->nv_sign = event->nv_sign > 0 || (state->explicit && event->nv_sign != -1);
@@ -1441,23 +1910,25 @@ index 542e580..58ea1b6 100644
  
      ass_reset_render_context(state, NULL);
      state->alignment = state->style->Alignment;
-@@ -2169,11 +2215,13 @@ static bool copy_or_simplify_outline(ASS_Outline *dst, const ASS_Outline *src,
+@@ -2315,13 +2364,15 @@ static bool copy_or_simplify_outline(ASS_Outline *dst, const ASS_Outline *src,
  static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
                                               const BitmapHashKey *k,
                                               const double m[3][3],
 -                                             int edges,
 +                                             int edges, int lod_tol,
+                                              bool allow_approx,
                                               bool *pre_simplified)
  {
      *pre_simplified = false;
+     size_t min_pts = allow_approx ? 256 : 320;
 -    if (!edges ||
 +    /* Nuvio (02/12/2026): lod_tol = ass_nv_set_outline_lod, the same
 +     * simplification without the rest of the edge mode. */
 +    if ((!edges && !lod_tol) ||
-         (ov->outline[0].n_points < 256 && ov->outline[1].n_points < 256))
+         (ov->outline[0].n_points < min_pts && ov->outline[1].n_points < min_pts))
          return ov->outline;
  
-@@ -2193,7 +2241,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
+@@ -2341,7 +2392,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
      if (!(max_scale > 1e-6) || !isfinite(max_scale))
          return ov->outline;
  
@@ -1466,15 +1937,15 @@ index 542e580..58ea1b6 100644
      double raw_tol = screen_tol / max_scale;
      if (!(raw_tol >= 8.0) || !isfinite(raw_tol))
          return ov->outline;
-@@ -2249,6 +2297,7 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
-     bool pre_simplified = false;
+@@ -2398,6 +2449,7 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
+     int edges = state->renderer->experimental_edges;
      const ASS_Outline *src_ol = select_outline_lod(k->outline, k, m,
-                                                    state->renderer->experimental_edges,
+                                                    edges,
 +                                                   state->renderer->nv_lod_tol,
+                                                    state->allow_outline_approx,
                                                     &pre_simplified);
  
-     ASS_Rect clip = {k->clip_min.x, k->clip_min.y, k->clip_max.x, k->clip_max.y};
-@@ -3381,6 +3430,24 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3586,6 +3638,24 @@ static void render_and_combine_glyphs(RenderContext *state,
                  flags |= FILTER_FILL_IN_BORDER;
  
              if (new_run) {
@@ -1499,7 +1970,7 @@ index 542e580..58ea1b6 100644
                  if (nb_bitmaps >= text_info->max_bitmaps) {
                      size_t new_size = 2 * text_info->max_bitmaps;
                      if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
-@@ -3399,6 +3466,10 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3604,6 +3674,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->effect_timing = info->effect_timing;
                  current_info->leftmost_x = OUTLINE_MAX;
  
@@ -1510,7 +1981,7 @@ index 542e580..58ea1b6 100644
                  FilterDesc *filter = &current_info->filter;
                  filter->flags = flags;
                  filter->be = info->be;
-@@ -3445,8 +3516,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3669,8 +3743,17 @@ static void render_and_combine_glyphs(RenderContext *state,
              ASS_Vector pos, pos_o;
              info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
              info->pos.y = double_to_d6(device_y) + info->pos.y;
@@ -1529,23 +2000,23 @@ index 542e580..58ea1b6 100644
  
              if (!info->bm && !info->bm_o)
                  continue;
-@@ -3751,6 +3831,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
-     CompositeHashKey *k = key;
+@@ -4004,6 +4087,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
      CompositeHashValue *v = value;
      memset(v, 0, sizeof(*v));
+     v->id = next_unique_bitmap_id(render_priv);
 +    v->nv_serial = nv_serial_next();
  
      if (ctx->base) {
          CompositeHashValue *base = (CompositeHashValue *) ctx->base;
-@@ -3951,6 +4032,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
-     ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
+@@ -4263,6 +4347,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
+     ASS_Image *img = my_draw_bitmap(render_priv, nbuffer, w, h, w, left, top,
                                      clr, NULL);
      if (img) {
 +        ((ASS_ImagePriv *) img)->nv_key = state->nv_event_key;   // Nuvio 0004: below its text
          img->next = event_images->imgs;
          event_images->imgs = img;
      }
-@@ -4033,6 +4115,12 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -4345,6 +4430,12 @@ render_event(RenderContext *state, ASS_Event *event,
      init_render_context(state, event);
      FLE_START;
  
@@ -1558,7 +2029,7 @@ index 542e580..58ea1b6 100644
      if (!parse_events(state, event))
          return false;
  
-@@ -4237,10 +4325,23 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -4558,10 +4649,23 @@ render_event(RenderContext *state, ASS_Event *event,
      event_images->event = event;
      event_images->imgs = render_text(state);
  
@@ -1583,7 +2054,50 @@ index 542e580..58ea1b6 100644
      ass_shaper_cleanup(state->shaper, text_info);
      free_render_context(state);
      FLE_PHASE(5);
-@@ -4260,13 +4361,15 @@ struct event_construct {
+@@ -4576,16 +4680,52 @@ struct event_construct {
+     bool rendered, ok;
+ };
+ 
++/* Per-renderer state of one event (collision memory, plateau hints).
++ * Normally in the event (two slots, one per renderer of a Nuvio split
++ * render); a stateless renderer (ass_set_stateless, KhooLy's render-ahead
++ * threads) keeps its own array indexed by event, so it never writes into the
++ * events the main renderer also uses. */
++static ASS_RenderPriv *event_slot(ASS_Renderer *priv, ASS_Event *event, bool create)
++{
++    if (priv->stateless) {
++        ASS_Track *track = priv->track;
++        long idx = track ? (long) (event - track->events) : -1;
++        if (idx < 0 || idx >= track->n_events)
++            return NULL;
++        if (idx >= priv->stateless_rp_n) {
++            if (!create)
++                return NULL;
++            int n = FFMAX(track->n_events, (int) idx + 1);
++            ASS_RenderPriv *rp = realloc(priv->stateless_rp, n * sizeof(*rp));
++            if (!rp)
++                return NULL;
++            memset(rp + priv->stateless_rp_n, 0,
++                   (n - priv->stateless_rp_n) * sizeof(*rp));
++            for (int i = priv->stateless_rp_n; i < n; i++)
++                rp[i].render_id = priv->render_id;
++            priv->stateless_rp = rp;
++            priv->stateless_rp_n = n;
++        }
++        return priv->stateless_rp + idx;
++    }
++    if (!event->render_priv) {
++        if (!create)
++            return NULL;
++        event->render_priv = calloc(2, sizeof(ASS_RenderPriv));
++        if (!event->render_priv)
++            return NULL;
++        event->render_priv[0].render_id = event->render_priv[1].render_id =
++            priv->render_id;
++    }
++    return event->render_priv + (priv->nv_slot ? 1 : 0);
++}
++
  static void update_timed_plateau_hint(ASS_Renderer *render_priv, ASS_Event *event,
                                        const RenderContext *state)
  {
@@ -1591,30 +2105,25 @@ index 542e580..58ea1b6 100644
 -    if (!known) {
 -        known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
 -        if (!known)
-+    /* Nuvio 0004: two slots, one per renderer of a split render. */
-+    if (!event->render_priv) {
-+        event->render_priv = calloc(2, sizeof(ASS_RenderPriv));
-+        if (!event->render_priv)
-             return;
+-            return;
 -        known->render_id = render_priv->render_id;
-+        event->render_priv[0].render_id = event->render_priv[1].render_id =
-+            render_priv->render_id;
-     }
-+    ASS_RenderPriv *known = event->render_priv + (render_priv->nv_slot ? 1 : 0);
+-    }
++    ASS_RenderPriv *known = event_slot(render_priv, event, true);
++    if (!known)
++        return;
      known->timed_text = event->Text;
      known->timed_look = render_priv->look_generation;
      known->transparent_from = 0;
-@@ -4394,7 +4497,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4713,7 +4853,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                   EventImages *event_images)
  {
      ASS_Renderer *render_priv = state->renderer;
 -    ASS_RenderPriv *known = event->render_priv;
-+    ASS_RenderPriv *known = event->render_priv ?
-+        event->render_priv + (render_priv->nv_slot ? 1 : 0) : NULL;   // Nuvio 0004
++    ASS_RenderPriv *known = event_slot(render_priv, event, false);
      if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS)
          return render_event(state, event, event_images);
  
-@@ -4442,6 +4546,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4761,6 +4901,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
          .margin_v = event->MarginV,
          .plateau_from = key_from,
          .plateau_until = key_until,
@@ -1622,24 +2131,21 @@ index 542e580..58ea1b6 100644
          .effect = { effect, strlen(effect) },
          .text = { event->Text, text_len },
      };
-@@ -4468,9 +4573,13 @@ ass_render_event(RenderContext *state, ASS_Event *event,
-     } else if (c.rendered && (!event->Effect || !event->Effect[0]) &&
+@@ -4786,11 +4927,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+         }
+     } else if (c.rendered && !ass_effect_is_transition(event->Effect) &&
                 (known || text_len >= 64)) {
-         if (!known) {
+-        if (!known) {
 -            known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
 -            if (known)
 -                known->render_id = render_priv->render_id;
-+            /* Nuvio 0004: two slots, one per renderer of a split render. */
-+            event->render_priv = calloc(2, sizeof(ASS_RenderPriv));
-+            if (event->render_priv) {
-+                event->render_priv[0].render_id = event->render_priv[1].render_id =
-+                    render_priv->render_id;
-+                known = event->render_priv + (render_priv->nv_slot ? 1 : 0);
-+            }
-         }
+-        }
++        if (!known)
++            known = event_slot(render_priv, event, true);
          if (known) {
              known->untimed_text = event->Text;
-@@ -4722,6 +4831,13 @@ static void update_look(ASS_Renderer *priv)
+             known->untimed_look = render_priv->look_generation;
+@@ -5097,6 +5235,13 @@ static void update_look(ASS_Renderer *priv)
      look_append_style(priv, &priv->user_override_style, false);
      look_append_int(priv, priv->render_id);
      look_append_int(priv, priv->experimental_edges);
@@ -1653,19 +2159,25 @@ index 542e580..58ea1b6 100644
      look_append_size(priv, priv->num_emfonts);
      look_append_u32(priv, ass_fontselect_generation(priv->fontselect));
      look_append_double(priv, priv->par_scale_x);
-@@ -5815,35 +5931,39 @@ static int cmp_event_layer(const void *p1, const void *p2)
+@@ -5209,7 +5354,8 @@ static inline bool event_in_transparent_plateau(const ASS_Renderer *priv,
+                                                 const ASS_Event *event,
+                                                 long long now)
+ {
+-    const ASS_RenderPriv *known = event->render_priv;
++    const ASS_RenderPriv *known =
++        event_slot((ASS_Renderer *) priv, (ASS_Event *) event, false);
+     if (known && known->timed_text == event->Text &&
+         known->timed_look == priv->look_generation &&
+         known->transparent_until > known->transparent_from) {
+@@ -6347,35 +6493,36 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
  {
-+    /* Nuvio 0004: two slots, one per renderer of a split render, so the two
-+     * renderers sharing the track don't reset each other's collision memory
-+     * on every frame (render_id differs). Slot 0 is the old single one. */
-     if (!event->render_priv) {
+-    if (!event->render_priv) {
 -        event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
-+        event->render_priv = calloc(2, sizeof(ASS_RenderPriv));
-         if (!event->render_priv)
-             return NULL;
-     }
+-        if (!event->render_priv)
+-            return NULL;
+-    }
 -    if (render_priv->render_id != event->render_priv->render_id) {
 -        const char *timed_text = event->render_priv->timed_text;
 -        uint32_t timed_look = event->render_priv->timed_look;
@@ -1690,7 +2202,12 @@ index 542e580..58ea1b6 100644
 -    }
 -
 -    return event->render_priv;
-+    ASS_RenderPriv *slot = event->render_priv + (render_priv->nv_slot ? 1 : 0);
++    /* Nuvio 0004: two slots, one per renderer of a split render, so the two
++     * renderers sharing the track don't reset each other's collision memory
++     * on every frame (render_id differs). Slot 0 is the old single one. */
++    ASS_RenderPriv *slot = event_slot(render_priv, event, true);
++    if (!slot)
++        return NULL;
 +    if (render_priv->render_id != slot->render_id) {
 +        const char *timed_text = slot->timed_text;
 +        uint32_t timed_look = slot->timed_look;
@@ -1718,20 +2235,75 @@ index 542e580..58ea1b6 100644
  }
  
  static int overlap(Rect *s1, Rect *s2)
+@@ -6452,6 +6599,28 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
+     return shift;
+ }
+ 
++static bool shared_screen(ASS_Event *event, ASS_Event *other, long long now)
++{
++    return other != event && other->Layer == event->Layer &&
++           other->Start <= now && other->Start + other->Duration > event->Start &&
++           !ass_event_is_positioned(other->Text);
++}
++
++/* Stateless mode: does this event's place depend on frames before this one
++ * (another event on its layer that started before it and is still shown)?
++ * A linear scan, only until the first hit of a frame (KhooLy's fork scans
++ * its time index; mpvNova's index is not kept per renderer). */
++static bool collision_history(ASS_Renderer *priv, ASS_Event *event)
++{
++    ASS_Track *track = priv->track;
++    if (!priv->stateless)
++        return true;
++    for (int i = 0; i < track->n_events; i++)
++        if (shared_screen(event, track->events + i, priv->time))
++            return true;
++    return false;
++}
++
+ static void
+ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
+ {
+@@ -6482,6 +6651,9 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
+         // zero-area events are therefore effectively fixed as well
+         if (!imgs[i].detect_collisions || !imgs[i].height  || !imgs[i].width)
+             continue;
++        if (!render_priv->history_dependent)
++            render_priv->history_dependent =
++                collision_history(render_priv, imgs[i].event);
+         priv = get_render_priv(render_priv, imgs[i].event);
+         if (priv && priv->height > 0) { // it's a fixed event
+             Rect s;
+@@ -6613,6 +6785,15 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
+         return NULL;
+     }
+ 
++    // Stateless: each frame on its own, no collision memory from the last one.
++    if (priv->stateless) {
++        priv->history_dependent = false;
++        for (int i = 0; i < priv->stateless_rp_n; i++) {
++            ASS_RenderPriv *rp = priv->stateless_rp + i;
++            rp->top = rp->height = rp->left = rp->width = 0;
++        }
++    }
++
+     // render events separately
+     int cnt = 0;
+     bool parallel = false;
 diff --git a/libass/ass_render.h b/libass/ass_render.h
-index 5b83bfa..7dc869d 100644
+index 1672a9c..ae8ca02 100644
 --- a/libass/ass_render.h
 +++ b/libass/ass_render.h
-@@ -65,6 +65,8 @@ typedef struct {
-     void *source;               // the cache value its bitmap belongs to, held
-     unsigned char *buffer;
+@@ -68,6 +68,8 @@ typedef struct {
      size_t ref_count;
+     uint64_t bitmap_id;
+     ASS_Renderer *pool_owner;
 +    unsigned long long nv_key;      // ass_nv_image_key (0004)
 +    uint64_t nv_serial;             // Nuvio: its pixels' owner (composite serial, or its own)
  } ASS_ImagePriv;
  
  typedef struct {
-@@ -127,6 +129,7 @@ typedef struct {
+@@ -138,6 +140,7 @@ typedef struct {
      int x, y;
      Bitmap *bm, *bm_o, *bm_s;   // glyphs, outline, shadow bitmaps
      CompositeHashValue *image;
@@ -1739,7 +2311,7 @@ index 5b83bfa..7dc869d 100644
  } CombinedBitmapInfo;
  
  typedef struct {
-@@ -315,6 +318,8 @@ struct render_context {
+@@ -328,6 +331,8 @@ struct render_context {
      int apply_font_scale;
      // whether this is assumed to be explicitly positioned
      int explicit;
@@ -1748,7 +2320,18 @@ index 5b83bfa..7dc869d 100644
  
      double screen_scale_x;
      double screen_scale_y;
-@@ -421,6 +426,12 @@ struct ass_renderer {
+@@ -404,6 +409,10 @@ struct ass_renderer {
+     double fit_height;          // content frame height without zoom & pan (fit to screen & letterboxed)
+     double fit_width;           // content frame width without zoom & pan (fit to screen & letterboxed)
+     ASS_Track *track;
++    bool stateless;             // ass_set_stateless
++    bool history_dependent;     // ass_frame_history_dependent
++    struct render_priv *stateless_rp;   // per event, stateless mode only
++    int stateless_rp_n;
+     long long time;             // frame's timestamp, ms
+     double par_scale_x;        // x scale applied to all glyphs to preserve text aspect ratio
+ 
+@@ -448,6 +457,12 @@ struct ass_renderer {
      uint64_t last_event_render_ns;
      ClipMemoEntry clip_memo[CLIP_MEMO_SIZE];
      ClipMemoEntry composite_clip_memo[CLIP_MEMO_SIZE];
@@ -1761,7 +2344,7 @@ index 5b83bfa..7dc869d 100644
  };
  
  typedef struct render_priv {
-@@ -473,4 +484,7 @@ void ass_event_pool_cache_limits(ASS_Renderer *renderer);
+@@ -502,4 +517,7 @@ void ass_event_pool_cache_limits(ASS_Renderer *renderer);
  // XXX: this is actually in ass.c, includes should be fixed later on
  void ass_lazy_track_init(ASS_Library *lib, ASS_Track *track);
  
@@ -1770,7 +2353,7 @@ index 5b83bfa..7dc869d 100644
 +
  #endif /* LIBASS_RENDER_H */
 diff --git a/libass/ass_render_api.c b/libass/ass_render_api.c
-index 581dbed..41797fa 100644
+index 581dbed..35253aa 100644
 --- a/libass/ass_render_api.c
 +++ b/libass/ass_render_api.c
 @@ -26,6 +26,7 @@
@@ -1781,7 +2364,7 @@ index 581dbed..41797fa 100644
  
  static void ass_reconfigure(ASS_Renderer *priv)
  {
-@@ -314,6 +315,123 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
+@@ -314,6 +315,133 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
      dst->settings.shaper = src->settings.shaper;
      dst->settings.use_margins = src->settings.use_margins;
      dst->render_id = src->render_id;
@@ -1905,6 +2488,40 @@ index 581dbed..41797fa 100644
 +int ass_nv_set_threads(int n) { (void) n; return 1; }
 +int ass_nv_get_threads(void) { return 1; }
 +#endif
++
++void ass_set_stateless(ASS_Renderer *priv, int stateless)
++{
++    priv->stateless = stateless;
++}
++
++int ass_frame_history_dependent(ASS_Renderer *priv)
++{
++    return priv->history_dependent;
++}
+diff --git a/libass/ass_strtod.c b/libass/ass_strtod.c
+index 91a38eb..7890601 100644
+--- a/libass/ass_strtod.c
++++ b/libass/ass_strtod.c
+@@ -190,6 +190,19 @@ ass_strtod(
+         sign = 0;
+     }
+ 
++    {
++        const char *q = p;
++        unsigned long long v = 0;
++        while (*q >= '0' && *q <= '9' && q - p < 15)
++            v = v * 10 + (*q++ - '0');
++        if (q != p && *q != '.' && *q != 'e' && *q != 'E' &&
++            !(*q >= '0' && *q <= '9')) {
++            if (endPtr != NULL)
++                *endPtr = (char *) q;
++            return sign ? -(double) v : (double) v;
++        }
++    }
++
+     /*
+      * Count the number of digits in the mantissa (including the decimal
+      * point), and also locate the decimal point.
 diff --git a/libass/ass_types.h b/libass/ass_types.h
 index 4d9e0ec..ee254be 100644
 --- a/libass/ass_types.h
@@ -1924,10 +2541,10 @@ index 4d9e0ec..ee254be 100644
  
  /**
 diff --git a/libass/ass_utils.c b/libass/ass_utils.c
-index 7b09f5b..cabd780 100644
+index 505283c..61004e7 100644
 --- a/libass/ass_utils.c
 +++ b/libass/ass_utils.c
-@@ -115,11 +115,29 @@ void *ass_try_realloc_array(void *ptr, size_t nmemb, size_t size)
+@@ -148,11 +148,29 @@ void *ass_try_realloc_array(void *ptr, size_t nmemb, size_t size)
  }
  
  #ifdef ASS_EVENT_THREADS
@@ -1962,7 +2579,7 @@ index 7b09f5b..cabd780 100644
  
  void ass_msg_buffer_begin(ASS_MsgBuffer *buffer, ASS_Library *library)
  {
-@@ -127,13 +145,13 @@ void ass_msg_buffer_begin(ASS_MsgBuffer *buffer, ASS_Library *library)
+@@ -160,13 +178,13 @@ void ass_msg_buffer_begin(ASS_MsgBuffer *buffer, ASS_Library *library)
             !buffer->truncated && buffer != worker_msg_buffer);
      buffer->library = library;
      buffer->previous = worker_msg_buffer;
@@ -1978,6 +2595,30 @@ index 7b09f5b..cabd780 100644
      buffer->previous = NULL;
  }
  
--- 
-2.53.0
-
+diff --git a/libass/libass.sym b/libass/libass.sym
+index 4cc6215..e088d04 100644
+--- a/libass/libass.sym
++++ b/libass/libass.sym
+@@ -36,6 +36,8 @@ ass_process_force_style
+ ass_set_message_cb
+ ass_fonts_update
+ ass_set_cache_limits
++ass_set_stateless
++ass_frame_history_dependent
+ ass_flush_events
+ ass_set_shaper
+ ass_set_line_position
+diff --git a/libass/meson.build b/libass/meson.build
+index 9eda958..27f2822 100644
+--- a/libass/meson.build
++++ b/libass/meson.build
+@@ -81,6 +81,9 @@ endif
+ if coretext
+     libass_src += src_coretext
+ endif
++if host_machine.system() == 'android'
++    libass_src += files('ass_android.c')
++endif
+ 
+ if enable_asm
+     asm_sources = []

@@ -169,12 +169,21 @@ if [ ! -f "$work/unibreak/.done" ]; then
     touch "$work/unibreak/.done"
 fi
 
-# mpvNova-libass (Laskco) at mpvNova's pin, plus Nuvio's libass-nv API
-# (third_party/libass-nv-40dd004.patch: the .tpk's hybrid.patch moved to this
-# pin). Nothing in it changes output unless the app calls ass_nv_*: mpv calls
-# only ass_nv_set_split, and only with MPV_NV_ASS_SPLIT=1. Defines as mpvNova
-# (ASS_EVENT_THREADS) and the hybrid (mpvNova's armv7 NEON engine).
-fetch libass https://github.com/Laskco/mpvNova-libass.git 40dd004399ba28fa53caae85b605b7d8ff4ca2d4 libass-nv-40dd004.patch
+# mpvNova-libass (Laskco) 6dc26f5d55, plus third_party/libass-nv-6dc26f5d55.patch:
+# Nuvio's libass-nv API and 32-bit Arm NEON engine, and from KhooLy/libass the
+# stateless renderer + history check (mpv's render-ahead), the parser fast
+# path, the Android font provider, parser-state and fonts-dir fixes. Nothing
+# Nuvio changes output unless the app calls ass_nv_*: mpv calls only
+# ass_nv_set_split, and only with MPV_NV_ASS_SPLIT=1. Defines as mpvNova
+# (ASS_EVENT_THREADS) and the hybrid (mpvNova's armv7 NEON engine). Keyed to
+# the patch like FFmpeg.
+lapatch=libass-nv-6dc26f5d55.patch
+lakey=$(sha256sum "$src/third_party/$lapatch" | cut -c1-16)
+if [ "$(cat "$work/libass/.key" 2>/dev/null)" != "$lakey" ]; then
+    rm -rf "$work/libass"
+fi
+fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
+echo "$lakey" > "$work/libass/.key"
 meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
     -Dlibunibreak=enabled -Dasm=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
     -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \

@@ -121,14 +121,15 @@ fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.1 "$ffpatch"
 echo "$ffkey" > "$work/ffmpeg/.key"
 if [ ! -f "$work/ffmpeg/.done" ]; then
     # mbedTLS checks the CPU with getauxval, which the sysroot provides through
-    # libglibc_polyfills.a; that calls dlsym, so configure's link tests need -ldl.
+    # libglibc_polyfills.a, which the toolchain adds after every other library and
+    # which calls dlsym: libdl has to stay linked though nothing before it uses it.
     mkdir -p "$work/ffmpeg/build"
     (cd "$work/ffmpeg/build" &&
         ../configure --prefix="$prefix" --target-os=linux --arch=arm --cpu=armv7-a \
             --enable-cross-compile --cross-prefix="$cross" \
             --pkg-config=pkg-config --pkg-config-flags=--static \
             --extra-cflags="-I$prefix/include $arch_flags" --extra-ldflags="-L$prefix/lib" \
-            --extra-libs=-ldl \
+            --extra-libs="-Wl,--no-as-needed -ldl -Wl,--as-needed" \
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \

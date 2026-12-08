@@ -30,6 +30,7 @@ struct esplus_sink {
 };
 
 struct mp_log;
+struct mp_image;
 struct esplus;
 
 struct esplus *esplus_get(struct mp_log *log);
@@ -91,7 +92,11 @@ struct esplus_frame {
     double pts, dur;    // seconds
     int w, h;           // surface size
     unsigned gen;
+    // Copied to mpv's memory on arrival (esplus_gl_copy): pkt and surf are
+    // NULL, the TV's buffer already went back. Whoever takes it sets it NULL.
+    struct mp_image *img;
 };
+bool esplus_gl_copy(struct esplus *e);   // frames come as NV12 copies
 void esplus_video_mode(int gl);   // vd_esplus: -1 the environment, 0 plane, 1 mpv draws
 bool esplus_gl(struct esplus *e);
 bool esplus_frame_pop(struct esplus *e, struct esplus_frame *f);

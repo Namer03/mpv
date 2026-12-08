@@ -13,6 +13,7 @@
 #include "common/msg.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
+#include "video/mp_image.h"
 #include "tizen_esplus.h"
 
 // The webOS sysroot's headers predate AT_HWCAP2 (Linux: 26).
@@ -133,11 +134,26 @@ static struct {
 } fn;
 
 // libtbm, for the probe's surface checks (optional).
+typedef struct {
+    unsigned char *ptr;
+    uint32_t size, offset, stride;
+    uint32_t reserved1, reserved2, reserved3;
+} tbm_plane;
+typedef struct {
+    uint32_t width, height, format, bpp, size, num_planes;
+    tbm_plane planes[4];
+    uint32_t reserved4, reserved5, reserved6;
+} tbm_info;
+#define TBM_OPTION_READ 1
+#define TBM_FMT_NV12 ('N' | ('V' << 8) | ('1' << 16) | ((uint32_t)'2' << 24))
+
 static struct {
     int (*is_valid)(void *);
     uint32_t (*width)(void *);
     uint32_t (*height)(void *);
     uint32_t (*format)(void *);
+    int (*map)(void *, int, tbm_info *);
+    int (*unmap)(void *);
 } tbm;
 
 enum {
@@ -217,7 +233,16 @@ struct esplus {
         uint64_t pts, dur;
         int w, h;
         unsigned gen;
+        struct mp_image *img;
     } fq[ESPLUS_FQ];
+    // The TV's own buffers are its decoder's working memory: it writes the
+    // next picture into one while mpv still shows it (frames half old, half
+    // new, judder; S95C, Love is War, 2026-12-08). With `glcopy` each frame is
+    // copied to mpv's memory as it arrives and the buffer goes straight back.
+    bool glcopy;
+    int64_t st_copy_ns;
+    int st_copy_n, st_copy_fail;
+    bool copy_logged;
     int fq_n;
     int gl_held;
     atomic_bool eos_seen;
@@ -307,6 +332,8 @@ static bool load(struct mp_log *log)
         *(void **)&tbm.width = dlsym(tl, "tbm_surface_get_width");
         *(void **)&tbm.height = dlsym(tl, "tbm_surface_get_height");
         *(void **)&tbm.format = dlsym(tl, "tbm_surface_get_format");
+        *(void **)&tbm.map = dlsym(tl, "tbm_surface_map");
+        *(void **)&tbm.unmap = dlsym(tl, "tbm_surface_unmap");
     }
     // Struct layouts differ between esplusplayer versions. Where the library
     // states its own sizes, log them (retail Tizen 9 armv7: 48 / 36 / 24, as
@@ -597,6 +624,41 @@ void esplus_probe_done(struct esplus *e, const char *result)
 
 // ---- mpv draws the video (MPV_ESPLUS_VIDEO=gl) ----
 
+// The TV's NV12 picture copied to mpv's memory (NULL if it cannot be read).
+static struct mp_image *copy_frame(struct esplus *e, void *surf, int64_t *ns)
+{
+    int64_t t0 = mp_time_ns();
+    tbm_info info = {0};
+    if (tbm.map(surf, TBM_OPTION_READ, &info))
+        return NULL;
+    struct mp_image *img = NULL;
+    int w = info.width & ~1, h = info.height & ~1;
+    if (info.format == TBM_FMT_NV12 && w > 0 && h > 0 && info.num_planes >= 1 &&
+        info.planes[0].ptr)
+        img = mp_image_alloc(IMGFMT_NV12, w, h);
+    if (img) {
+        const uint8_t *y = info.planes[0].ptr;
+        int ys = info.planes[0].stride;
+        const uint8_t *uv = info.num_planes > 1 ? info.planes[1].ptr
+                                                : y + (size_t)ys * info.height;
+        int uvs = info.num_planes > 1 ? info.planes[1].stride : ys;
+        memcpy_pic(img->planes[0], y, w, h, img->stride[0], ys);
+        memcpy_pic(img->planes[1], uv, w, h / 2, img->stride[1], uvs);
+    }
+    if (!e->copy_logged) {
+        e->copy_logged = true;
+        MP_INFO(e, "mpv video: copying the TV's frames: %ux%u format %c%c%c%c, %u plane(s), "
+                "strides %u/%u -> %s\n", info.width, info.height,
+                (char)(info.format & 0xff), (char)((info.format >> 8) & 0xff),
+                (char)((info.format >> 16) & 0xff), (char)(info.format >> 24),
+                info.num_planes, info.planes[0].stride, info.planes[1].stride,
+                img ? "ok" : "NOT COPIED");
+    }
+    tbm.unmap(surf);
+    *ns = mp_time_ns() - t0;
+    return img;
+}
+
 static void on_frame_gl(const void *pkt, void *ud)
 {
     struct esplus *e = ud;
@@ -606,7 +668,19 @@ static void on_frame_gl(const void *pkt, void *ud)
     int at;
     void *surf = probe_surface(w, &at);
     bool keep = false;
+    struct mp_image *img = NULL;
+    int64_t copy_ns = 0;
+    if (surf && e->glcopy)
+        img = copy_frame(e, surf, &copy_ns);
     mp_mutex_lock(&e->fq_lock);
+    if (surf && e->glcopy) {
+        if (img) {
+            e->st_copy_ns += copy_ns;
+            e->st_copy_n++;
+        } else {
+            e->st_copy_fail++;
+        }
+    }
     if (!e->st_in++) {
         MP_INFO(e, "mpv video: first frame from the TV (%s, pts %.3f s, started %d)\n",
                 surf ? "with a surface" : "NO surface",
@@ -638,7 +712,7 @@ static void on_frame_gl(const void *pkt, void *ud)
                     e->seek_pending ? " (another seek is pending)" : "");
         }
     }
-    if (!surf) {
+    if (!surf || (e->glcopy && !img)) {
         e->st_drop_full++;
     } else if (e->seek_pending) {
         e->st_drop_seek++;   // decoded before the seek: not wanted
@@ -646,25 +720,38 @@ static void on_frame_gl(const void *pkt, void *ud)
         e->st_drop_full++;
     } else {
         e->fq[e->fq_n++] = (struct esplus_qframe){
-            .pkt = (void *)pkt, .surf = surf,
+            // A copied frame keeps no TV buffer: that goes back at once.
+            .pkt = img ? NULL : (void *)pkt, .surf = img ? NULL : surf,
             .pts = w[0] | ((uint64_t)w[1] << 32),
             .dur = w[2] | ((uint64_t)w[3] << 32),
-            .w = tbm.width ? (int)tbm.width(surf) : 0,
-            .h = tbm.height ? (int)tbm.height(surf) : 0,
+            .w = img ? img->w : tbm.width ? (int)tbm.width(surf) : 0,
+            .h = img ? img->h : tbm.height ? (int)tbm.height(surf) : 0,
             .gen = atomic_load(&e->gen),
+            .img = img,
         };
         e->st_last_pts = e->fq[e->fq_n - 1].pts;
         keep = true;
     }
+    bool back_now = !keep || img;   // the TV buffer is not kept
     bool later = false;
-    if (!keep && e->giveback_n < MP_ARRAY_SIZE(e->giveback)) {
+    if (back_now && e->giveback_n < MP_ARRAY_SIZE(e->giveback)) {
         e->giveback[e->giveback_n++] = (void *)pkt;
         later = true;
     }
     mp_mutex_unlock(&e->fq_lock);
-    if (!keep && !later && h && fn.decoded_buffer_destroy)
+    if (!keep)
+        talloc_free(img);
+    if (back_now && !later && h && fn.decoded_buffer_destroy)
         fn.decoded_buffer_destroy(h, (void *)pkt);
     wake(e, ESPLUS_VIDEO);
+}
+
+bool esplus_gl_copy(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool r = e->h && e->gl && e->glcopy;
+    mp_mutex_unlock(&lock);
+    return r;
 }
 
 // Called with `lock` held, from mpv's threads (advance).
@@ -698,8 +785,9 @@ static void gl_drop_queue(struct esplus *e, bool give_back)
     mp_mutex_unlock(&e->fq_lock);
     unsigned g = atomic_load(&e->gen);
     for (int i = 0; i < n; i++) {
-        if (give_back && e->h && q[i].gen == g && fn.decoded_buffer_destroy)
+        if (give_back && e->h && q[i].pkt && q[i].gen == g && fn.decoded_buffer_destroy)
             fn.decoded_buffer_destroy(e->h, q[i].pkt);
+        talloc_free(q[i].img);
     }
 }
 
@@ -739,16 +827,19 @@ bool esplus_frame_pop(struct esplus *e, struct esplus_frame *f)
         struct esplus_qframe q = e->fq[0];
         memmove(&e->fq[0], &e->fq[1], (e->fq_n - 1) * sizeof(e->fq[0]));
         e->fq_n--;
-        if (q.gen != g)
+        if (q.gen != g) {
+            talloc_free(q.img);
             continue;   // from a player that is gone
+        }
         *f = (struct esplus_frame){
             .e = e, .pkt = q.pkt, .surf = q.surf,
             .pts = q.pts / 1e3, .dur = q.dur / 1e3,
             .w = q.w, .h = q.h, .gen = q.gen,
+            .img = q.img,
         };
         e->gl_held++;
         e->st_out++;
-        if (e->held_n < ESPLUS_FQ)
+        if (q.surf && e->held_n < ESPLUS_FQ)
             e->held_surf[e->held_n++] = q.surf;
         got = true;
     }
@@ -772,13 +863,15 @@ void esplus_frame_release(struct esplus_frame *f)
     if (!e)
         return;
     mp_mutex_lock(&lock);
-    if (e->h && atomic_load(&e->gen) == f->gen && fn.decoded_buffer_destroy)
+    if (f->pkt && e->h && atomic_load(&e->gen) == f->gen && fn.decoded_buffer_destroy)
         fn.decoded_buffer_destroy(e->h, f->pkt);
     mp_mutex_unlock(&lock);
+    talloc_free(f->img);   // a copy vd_esplus did not take
+    f->img = NULL;
     mp_mutex_lock(&e->fq_lock);
     e->gl_held--;
     e->st_ret++;
-    for (int i = 0; i < e->held_n; i++) {
+    for (int i = 0; f->surf && i < e->held_n; i++) {
         if (e->held_surf[i] == f->surf) {
             e->held_surf[i] = e->held_surf[--e->held_n];
             break;
@@ -819,6 +912,12 @@ static void gl_report(struct esplus *e, int64_t now)
     e->st_in_win = e->st_in;
     e->st_out_win = e->st_out;
     int64_t seek_t = e->seek_t;
+    if (e->glcopy)
+        MP_INFO(e, "mpv video: %d frames copied from the TV's buffers, %.2f ms each, "
+                "%d could not be read\n", e->st_copy_n,
+                e->st_copy_n ? e->st_copy_ns / 1e6 / e->st_copy_n : 0.0, e->st_copy_fail);
+    e->st_copy_ns = 0;
+    e->st_copy_n = e->st_copy_fail = 0;
     mp_mutex_unlock(&e->fq_lock);
     if (seek_t && atomic_load(&e->seeking)) {
         MP_INFO(e, "mpv video: the TV is still seeking, %.0f ms after the seek; fed since: "
@@ -923,6 +1022,9 @@ static void teardown(struct esplus *e)
     e->st_prev_pts = 0;
     e->st_back = e->st_reuse = e->st_logged = e->held_n = 0;
     e->giveback_n = e->st_giveback = 0;
+    e->st_copy_ns = 0;
+    e->st_copy_n = e->st_copy_fail = 0;
+    e->copy_logged = false;
     e->seek_t = 0;
     e->seek_frame_logged = false;
     mp_mutex_unlock(&e->fq_lock);
@@ -1069,6 +1171,14 @@ static void read_switches(struct esplus *e)
     // (owner's tester, 07/12/2026); copy and scale are the fallbacks.
     e->glbuf = gb && !strcmp(gb, "copy") ? FRAME_BUFFER_COPY :
                gb && !strcmp(gb, "scale") ? FRAME_BUFFER_SCALE : FRAME_BUFFER_REFERENCE;
+    // Copy the TV's own buffers on arrival (MPV_ESPLUS_GLCOPY=0: draw them
+    // in place, as before; judders where the TV writes into a shown buffer).
+    const char *gc = getenv("MPV_ESPLUS_GLCOPY");
+    e->glcopy = e->gl && e->glbuf == FRAME_BUFFER_REFERENCE &&
+                !(gc && !strcmp(gc, "0")) && tbm.map && tbm.unmap;
+    if (e->gl && e->glbuf == FRAME_BUFFER_REFERENCE && !e->glcopy)
+        MP_INFO(e, "mpv video: the TV's buffers are drawn in place (%s)\n",
+                tbm.map && tbm.unmap ? "MPV_ESPLUS_GLCOPY=0" : "no tbm_surface_map");
     e->gl_w = gl_size_w;
     e->gl_h = gl_size_h;
     if (e->gl)
@@ -1083,6 +1193,8 @@ static void read_switches(struct esplus *e)
             e->probe == 2 ? "frames, no video plane" : "off",
             !e->gl ? "on the TV's video plane" :
             e->glbuf == FRAME_BUFFER_COPY ? "drawn by mpv (TV copies)" :
+            e->glbuf == FRAME_BUFFER_REFERENCE && e->glcopy ?
+                "drawn by mpv (TV's own buffers, copied on arrival)" :
             e->glbuf == FRAME_BUFFER_REFERENCE ? "drawn by mpv (TV's own buffers)" :
             "drawn by mpv (TV scales)");
 }

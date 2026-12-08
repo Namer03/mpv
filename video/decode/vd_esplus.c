@@ -369,6 +369,23 @@ static void process(struct mp_filter *f)
     mp_filter_internal_mark_progress(f);
 }
 
+// While the stand-in is the only picture out, nothing else comes until mpv
+// starts its audio (the TV hands back pictures only after it has audio). mpv
+// normally waits for a second picture before it sets up its video output, so
+// say the output is stalled: it then starts with the one picture it has, as it
+// does for MediaCodec. Without this the VO was never set up and "mpv draws"
+// stayed black with no audio (S95C, Love is War and The Outsiders, 2026-12-08).
+static int control(struct mp_filter *f, enum dec_ctrl cmd, void *arg)
+{
+    struct priv *p = f->priv;
+
+    if (cmd == VDCTRL_CHECK_OUTPUT_STALLED) {
+        *(bool *)arg = p->gl && p->ph_out;
+        return CONTROL_TRUE;
+    }
+    return CONTROL_UNKNOWN;
+}
+
 static void reset(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -512,6 +529,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->log = f->log;
     p->codec = codec;
     p->public.f = f;
+    p->public.control = control;
     p->need_keyframe = true;
 
     if (codecs[index].bsf && has_iso_config(codec) && !init_bsf(p, codecs[index].bsf)) {

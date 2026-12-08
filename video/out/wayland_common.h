@@ -18,12 +18,16 @@
 #ifndef MPLAYER_WAYLAND_COMMON_H
 #define MPLAYER_WAYLAND_COMMON_H
 
+#include <time.h>
 #include <wayland-client.h>
 
 #include "input/event.h"
 #include "video/mp_image.h"
 #include "vo.h"
 #include "xdg-activation-v1.h"
+
+#define MP_WL_RELEASE_OR_DESTROY(type, object, since) \
+    (type##_get_version(object) >= (since) ? type##_release : type##_destroy)(object)
 
 struct compositor_format;
 struct vo_wayland_seat;
@@ -177,6 +181,7 @@ struct vo_wayland_state {
     struct mp_present *present;
     int64_t refresh_interval;
     bool present_clock;
+    clockid_t present_clock_id;
     bool use_present;
 
     /* single-pixel-buffer */

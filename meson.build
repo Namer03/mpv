@@ -418,6 +418,7 @@ if not features['win32-threads']
                                          'pthread_condattr_setclock',
                                          args: '-D_GNU_SOURCE',
                                          dependencies: pthreads)}
+    features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
     dependencies += pthreads
 endif
 
@@ -1713,6 +1714,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/event_helper.swift',
                            'osdep/mac/input_helper.swift',
                            'osdep/mac/log_helper.swift',
+                           'osdep/mac/menu.swift',
                            'osdep/mac/menu_bar.swift',
                            'osdep/mac/option_helper.swift',
                            'osdep/mac/precise_timer.swift',
@@ -1721,6 +1723,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/swift_extensions.swift',
                            'osdep/mac/type_helper.swift',
                            'video/out/mac/common.swift',
+                           'video/out/mac/menu_context.swift',
                            'video/out/mac/title_bar.swift',
                            'video/out/mac/view.swift',
                            'video/out/mac/window.swift')

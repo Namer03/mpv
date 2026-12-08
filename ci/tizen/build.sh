@@ -109,7 +109,16 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_ICU=OFF
 
 # FFmpeg, libass and libplacebo as mpvNova (Laskco/mpvNova buildscripts/include/depinfo.sh).
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.1
+# Plus Nuvio's 32-bit Arm NEON for 10-bit H.264 (Hi10P, decoded on the CPU on
+# Tizen TVs; FFmpeg has it only for AArch64 and x86). The build is keyed to
+# the patch: a changed patch fetches and builds FFmpeg again.
+ffpatch=ffmpeg-arm-h264-10bit.patch
+ffkey=$(sha256sum "$src/third_party/$ffpatch" | cut -c1-16)
+if [ "$(cat "$work/ffmpeg/.key" 2>/dev/null)" != "$ffkey" ]; then
+    rm -rf "$work/ffmpeg"
+fi
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.1 "$ffpatch"
+echo "$ffkey" > "$work/ffmpeg/.key"
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     (cd "$work/ffmpeg/build" &&

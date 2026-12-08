@@ -1,0 +1,273 @@
+diff --git a/libavcodec/arm/Makefile b/libavcodec/arm/Makefile
+index 6136010..80dc166 100644
+--- a/libavcodec/arm/Makefile
++++ b/libavcodec/arm/Makefile
+@@ -104,6 +104,7 @@ NEON-OBJS-$(CONFIG_H264DSP)            += arm/h264dsp_neon.o            \
+                                           arm/h264idct_neon.o
+ NEON-OBJS-$(CONFIG_H264PRED)           += arm/h264pred_neon.o
+ NEON-OBJS-$(CONFIG_H264QPEL)           += arm/h264qpel_neon.o           \
++                                          arm/h264qpel10_neon.o         \
+                                           arm/hpeldsp_neon.o
+ NEON-OBJS-$(CONFIG_HPELDSP)            += arm/hpeldsp_init_neon.o       \
+                                           arm/hpeldsp_neon.o
+diff --git a/libavcodec/arm/h264qpel10_neon.S b/libavcodec/arm/h264qpel10_neon.S
+new file mode 100755
+index 0000000..6176197
+--- /dev/null
++++ b/libavcodec/arm/h264qpel10_neon.S
+@@ -0,0 +1,209 @@
++/*
++ * H.264 10-bit quarter-pel luma motion compensation, ARMv7 NEON.
++ *
++ * The 6-tap filter (1, -5, 20, 20, -5, 1) stays in unsigned 16-bit lanes,
++ * as in the AArch64 version: the positive part (a+f) + 20*(c+d) is at most
++ * 42 * 1023, the 5*(b+e) part is taken off with a saturating subtract (a
++ * negative result is clipped to 0 anyway), then (x + 16) >> 5 and a clip
++ * to 1023.
++ *
++ * Positions with the 2-D (hv) filter (mc21, mc12, mc22, mc32, mc23) and the
++ * copy (mc00) stay in C, as on AArch64.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/arm/asm.S"
++
++/*
++ * Internal helpers, 8 columns of 16-bit pixels, `r12` rows:
++ *   r0 dst (advanced), r1 src (clobbered), r2 src stride, r3 dst stride,
++ *   r4 second source for the _l2 forms (advanced), r5 its stride.
++ * They expect d0[0] = 5, d0[1] = 20 and q1 = 1023 (lp_const) and touch only
++ * q2, q3 and q8-q15 besides; r6-r11 are left alone.
++ */
++
++.macro  lp_const
++        movw            r6,  #5
++        movt            r6,  #20
++        vmov.32         d0[0], r6
++        vmvn.i16        q1,  #0xfc00
++.endm
++
++/* out = clip((a+f) + 20*(c+d) - 5*(b+e), rounded >> 5) */
++.macro  lp_finish       out, af, cd, be
++        vmla.i16        \af, \cd, d0[1]
++        vmul.i16        \be, \be, d0[0]
++        vqsub.u16       \out, \af, \be
++        vrshr.u16       \out, \out, #5
++        vmin.u16        \out, \out, q1
++.endm
++
++.macro  h_lowpass8      type, sfx, l2
++function \type\()_h264_qpel8_h_lowpass\sfx\()_neon_10
++        sub             r1,  r1,  #4
++1:      vld1.16         {q8,  q9},  [r1], r2
++        vext.16         q10, q8,  q9,  #2
++        vext.16         q11, q8,  q9,  #3
++        vext.16         q12, q8,  q9,  #1
++        vext.16         q13, q8,  q9,  #4
++        vext.16         q14, q8,  q9,  #5
++        vadd.i16        q10, q10, q11
++        vadd.i16        q12, q12, q13
++        vadd.i16        q14, q8,  q14
++        lp_finish       q14, q14, q10, q12
++  .if \l2
++        vld1.16         {q15},  [r4], r5
++        vrhadd.u16      q14, q14, q15
++  .endif
++  .ifc \type,avg
++        vld1.16         {q15},  [r0]
++        vrhadd.u16      q14, q14, q15
++  .endif
++        vst1.16         {q14},  [r0], r3
++        subs            r12, r12, #1
++        bne             1b
++        bx              lr
++endfunc
++.endm
++
++        h_lowpass8      put, ,    0
++        h_lowpass8      avg, ,    0
++        h_lowpass8      put, _l2, 1
++        h_lowpass8      avg, _l2, 1
++
++.macro  v_lowpass8      type, sfx, l2
++function \type\()_h264_qpel8_v_lowpass\sfx\()_neon_10
++        sub             r1,  r1,  r2,  lsl #1
++        vld1.16         {q8},   [r1], r2
++        vld1.16         {q9},   [r1], r2
++        vld1.16         {q10},  [r1], r2
++        vld1.16         {q11},  [r1], r2
++        vld1.16         {q12},  [r1], r2
++1:      vld1.16         {q13},  [r1], r2
++        vadd.i16        q14, q10, q11
++        vadd.i16        q15, q9,  q12
++        vadd.i16        q2,  q8,  q13
++        lp_finish       q2,  q2,  q14, q15
++  .if \l2
++        vld1.16         {q3},   [r4], r5
++        vrhadd.u16      q2,  q2,  q3
++  .endif
++  .ifc \type,avg
++        vld1.16         {q3},   [r0]
++        vrhadd.u16      q2,  q2,  q3
++  .endif
++        vst1.16         {q2},   [r0], r3
++        vmov            q8,  q9
++        vmov            q9,  q10
++        vmov            q10, q11
++        vmov            q11, q12
++        vmov            q12, q13
++        subs            r12, r12, #1
++        bne             1b
++        bx              lr
++endfunc
++.endm
++
++        v_lowpass8      put, ,    0
++        v_lowpass8      avg, ,    0
++        v_lowpass8      put, _l2, 1
++        v_lowpass8      avg, _l2, 1
++
++/* Run an 8-column helper on r7 (dst), r8 (src), r9 (second source); twice,
++ * 16 bytes (8 pixels) apart, for 16x16. */
++.macro  call8           fn,  rows
++        mov             r0,  r7
++        mov             r1,  r8
++        mov             r4,  r9
++        mov             r12, #\rows
++        bl              \fn
++.endm
++
++.macro  halves          fn,  size
++        call8           \fn, \size
++  .if \size == 16
++        add             r7,  r7,  #16
++        add             r8,  r8,  #16
++        add             r9,  r9,  #16
++        call8           \fn, \size
++  .endif
++.endm
++
++/* One filter direction, optionally averaged (l2) with the full-pel pixels at
++ * src + `l2off` (in bytes, `l2row` = 1 adds one row). */
++.macro  qpel_1d         type, size, mc, fn, l2off, l2row
++function ff_\type\()_h264_qpel\size\()_\mc\()_neon_10, export=1
++        push            {r4-r10, lr}
++        lp_const
++        mov             r7,  r0
++        mov             r8,  r1
++        add             r9,  r1,  #\l2off
++  .if \l2row
++        add             r9,  r9,  r2
++  .endif
++        mov             r3,  r2
++        mov             r5,  r2
++        halves          \fn, \size
++        pop             {r4-r10, pc}
++endfunc
++.endm
++
++/* Diagonal positions: average of the horizontal half-pel at src + `hrow`
++ * rows and the vertical half-pel at src + `vcol` pixels. */
++.macro  qpel_diag       type, size, mc, hrow, vcol
++function ff_\type\()_h264_qpel\size\()_\mc\()_neon_10, export=1
++        push            {r4-r10, lr}
++        sub             sp,  sp,  #512
++        lp_const
++        mov             r10, r0
++        mov             r6,  r1
++        mov             r7,  sp
++        mov             r8,  r1
++  .if \hrow
++        add             r8,  r8,  r2
++  .endif
++        mov             r3,  #32
++        halves          put_h264_qpel8_h_lowpass_neon_10, \size
++        mov             r7,  r10
++        add             r8,  r6,  #(\vcol * 2)
++        mov             r9,  sp
++        mov             r3,  r2
++        mov             r5,  #32
++        halves          \type\()_h264_qpel8_v_lowpass_l2_neon_10, \size
++        add             sp,  sp,  #512
++        pop             {r4-r10, pc}
++endfunc
++.endm
++
++.macro  qpel_all        type, size
++        qpel_1d         \type, \size, mc10, \type\()_h264_qpel8_h_lowpass_l2_neon_10, 0, 0
++        qpel_1d         \type, \size, mc20, \type\()_h264_qpel8_h_lowpass_neon_10,    0, 0
++        qpel_1d         \type, \size, mc30, \type\()_h264_qpel8_h_lowpass_l2_neon_10, 2, 0
++        qpel_1d         \type, \size, mc01, \type\()_h264_qpel8_v_lowpass_l2_neon_10, 0, 0
++        qpel_1d         \type, \size, mc02, \type\()_h264_qpel8_v_lowpass_neon_10,    0, 0
++        qpel_1d         \type, \size, mc03, \type\()_h264_qpel8_v_lowpass_l2_neon_10, 0, 1
++        qpel_diag       \type, \size, mc11, 0, 0
++        qpel_diag       \type, \size, mc31, 0, 1
++        qpel_diag       \type, \size, mc13, 1, 0
++        qpel_diag       \type, \size, mc33, 1, 1
++.endm
++
++        qpel_all        put, 8
++        qpel_all        avg, 8
++        qpel_all        put, 16
++        qpel_all        avg, 16
+diff --git a/libavcodec/arm/h264qpel_init_arm.c b/libavcodec/arm/h264qpel_init_arm.c
+index 71237be..2695675 100644
+--- a/libavcodec/arm/h264qpel_init_arm.c
++++ b/libavcodec/arm/h264qpel_init_arm.c
+@@ -94,6 +94,23 @@ void ff_avg_h264_qpel8_mc13_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t str
+ void ff_avg_h264_qpel8_mc23_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+ void ff_avg_h264_qpel8_mc33_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+ 
++
++enum { ff_h264qpel_idx_mc10 = 1, ff_h264qpel_idx_mc20 = 2, ff_h264qpel_idx_mc30 = 3,
++       ff_h264qpel_idx_mc01 = 4, ff_h264qpel_idx_mc11 = 5, ff_h264qpel_idx_mc31 = 7,
++       ff_h264qpel_idx_mc02 = 8, ff_h264qpel_idx_mc03 = 12, ff_h264qpel_idx_mc13 = 13,
++       ff_h264qpel_idx_mc33 = 15 };
++#define QPEL10(type, size, mc) \
++void ff_##type##_h264_qpel##size##_##mc##_neon_10(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
++#define QPEL10_ALL(type, size) \
++    QPEL10(type, size, mc10) QPEL10(type, size, mc20) QPEL10(type, size, mc30) \
++    QPEL10(type, size, mc01) QPEL10(type, size, mc02) QPEL10(type, size, mc03) \
++    QPEL10(type, size, mc11) QPEL10(type, size, mc31) QPEL10(type, size, mc13) \
++    QPEL10(type, size, mc33)
++QPEL10_ALL(put, 16)
++QPEL10_ALL(put, 8)
++QPEL10_ALL(avg, 16)
++QPEL10_ALL(avg, 8)
++
+ av_cold void ff_h264qpel_init_arm(H264QpelContext *c, int bit_depth)
+ {
+     const int high_bit_depth = bit_depth > 8;
+@@ -168,4 +185,17 @@ av_cold void ff_h264qpel_init_arm(H264QpelContext *c, int bit_depth)
+         c->avg_h264_qpel_pixels_tab[1][14] = ff_avg_h264_qpel8_mc23_neon;
+         c->avg_h264_qpel_pixels_tab[1][15] = ff_avg_h264_qpel8_mc33_neon;
+     }
++    if (have_neon(cpu_flags) && bit_depth == 10) {
++#define SET10(type, i, size, mc) \
++        c->type##_h264_qpel_pixels_tab[i][ff_h264qpel_idx_##mc] = ff_##type##_h264_qpel##size##_##mc##_neon_10;
++#define SET10_ALL(type, i, size) \
++        SET10(type, i, size, mc10) SET10(type, i, size, mc20) SET10(type, i, size, mc30) \
++        SET10(type, i, size, mc01) SET10(type, i, size, mc02) SET10(type, i, size, mc03) \
++        SET10(type, i, size, mc11) SET10(type, i, size, mc31) SET10(type, i, size, mc13) \
++        SET10(type, i, size, mc33)
++        SET10_ALL(put, 0, 16)
++        SET10_ALL(put, 1, 8)
++        SET10_ALL(avg, 0, 16)
++        SET10_ALL(avg, 1, 8)
++    }
+ }

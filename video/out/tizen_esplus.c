@@ -629,32 +629,38 @@ static struct mp_image *copy_frame(struct esplus *e, void *surf, int64_t *ns)
 {
     int64_t t0 = mp_time_ns();
     tbm_info info = {0};
-    if (tbm.map(surf, TBM_OPTION_READ, &info))
-        return NULL;
-    struct mp_image *img = NULL;
+    if (!e->copy_logged)
+        MP_INFO(e, "mpv video: mapping the first TV frame buffer (%p)\n", surf);
+    int r = tbm.map(surf, TBM_OPTION_READ, &info);
+    int64_t t_map = mp_time_ns() - t0;
     int w = info.width & ~1, h = info.height & ~1;
-    if (info.format == TBM_FMT_NV12 && w > 0 && h > 0 && info.num_planes >= 1 &&
-        info.planes[0].ptr)
-        img = mp_image_alloc(IMGFMT_NV12, w, h);
+    const uint8_t *y = info.planes[0].ptr;
+    uint32_t ys = info.planes[0].stride;
+    const uint8_t *uv = info.num_planes > 1 ? info.planes[1].ptr : NULL;
+    uint32_t uvs = info.num_planes > 1 ? info.planes[1].stride : 0;
+    // Only a full picture inside what the TV says it mapped is read.
+    bool ok = !r && info.format == TBM_FMT_NV12 && w > 0 && h > 0 && y && uv &&
+              ys >= (uint32_t)w && uvs >= (uint32_t)w &&
+              info.planes[0].size >= ys * (uint32_t)(h - 1) + w &&
+              info.planes[1].size >= uvs * (uint32_t)(h / 2 - 1) + w;
+    if (!e->copy_logged) {
+        // Logged before anything is read, so a crash in the copy still shows it.
+        e->copy_logged = true;
+        MP_INFO(e, "mpv video: TV frame buffer: map -> %d in %.2f ms, %ux%u format %c%c%c%c, "
+                "%u plane(s), Y stride %u size %u, UV stride %u size %u -> %s\n",
+                r, t_map / 1e6, info.width, info.height,
+                (char)(info.format & 0xff), (char)((info.format >> 8) & 0xff),
+                (char)((info.format >> 16) & 0xff), (char)(info.format >> 24),
+                info.num_planes, ys, info.planes[0].size, uvs, info.planes[1].size,
+                ok ? "copying" : "NOT COPIED");
+    }
+    struct mp_image *img = ok ? mp_image_alloc(IMGFMT_NV12, w, h) : NULL;
     if (img) {
-        const uint8_t *y = info.planes[0].ptr;
-        int ys = info.planes[0].stride;
-        const uint8_t *uv = info.num_planes > 1 ? info.planes[1].ptr
-                                                : y + (size_t)ys * info.height;
-        int uvs = info.num_planes > 1 ? info.planes[1].stride : ys;
         memcpy_pic(img->planes[0], y, w, h, img->stride[0], ys);
         memcpy_pic(img->planes[1], uv, w, h / 2, img->stride[1], uvs);
     }
-    if (!e->copy_logged) {
-        e->copy_logged = true;
-        MP_INFO(e, "mpv video: copying the TV's frames: %ux%u format %c%c%c%c, %u plane(s), "
-                "strides %u/%u -> %s\n", info.width, info.height,
-                (char)(info.format & 0xff), (char)((info.format >> 8) & 0xff),
-                (char)((info.format >> 16) & 0xff), (char)(info.format >> 24),
-                info.num_planes, info.planes[0].stride, info.planes[1].stride,
-                img ? "ok" : "NOT COPIED");
-    }
-    tbm.unmap(surf);
+    if (!r)
+        tbm.unmap(surf);
     *ns = mp_time_ns() - t0;
     return img;
 }
@@ -1331,7 +1337,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
     e->configured[ESPLUS_VIDEO] = true;
     talloc_free(e->vi_codec);
     e->vi_codec = info->codec_data_len > 0 ?
-        talloc_memdup(e, info->codec_data, info->codec_data_len) : NULL;
+        talloc_memdup(e, (void *)info->codec_data, info->codec_data_len) : NULL;
     e->vi = vi;
     e->vi.codec_data = e->vi_codec;
     ok = true;

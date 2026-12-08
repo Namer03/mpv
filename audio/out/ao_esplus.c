@@ -90,7 +90,9 @@ static int init(struct ao *ao)
             mp_chmap_sel_add_map(&sel, &m);
     }
     mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
-    if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, false))
+    // Surround: the TV's output is HDMI/eARC, so multichannel is safe (mpv's
+    // default audio-channels=auto-safe otherwise mixes everything to stereo).
+    if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, surround))
         return -1;
     ao->format = bits == 32 ? AF_FORMAT_S32 : AF_FORMAT_S16;
     ao->samplerate = rate;

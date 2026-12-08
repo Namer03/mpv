@@ -35,9 +35,18 @@ struct priv {
     // frames are output instead of placeholders for the video plane.
     bool gl;
     bool eos_sent;
+    // mpv draws the video: one black stand-in picture at the first packet's
+    // time after setup and after each seek. mpv starts its audio only once it
+    // has a picture, and the TV finishes setting up only once it has audio
+    // (S95C: "mpv draws" hung at prepare, 2026-12-08). Pictures the TV hands
+    // back at or before that time are dropped (no time going backwards).
+    bool ph_due, ph_ready, ph_out;
+    double ph_pts;
     // Dolby Vision -> HDR10+ (MPV_ESPLUS_HDR10PLUS=1, plane only): the bytes
-    // sent for `held`, made once when it is taken.
+    // sent for `held`, made once when it is taken, and the same HDR10+ for the
+    // packet's own HDR10+ field.
     struct esplus_hdr10p *hdr10p;
+    struct esplus_hdr_info hi;
     const uint8_t *send;
     int send_len;
 };
@@ -110,8 +119,9 @@ static void take(struct priv *p, struct demux_packet *pkt)
 {
     p->send = p->bsf ? p->out->data : pkt->buffer;
     p->send_len = p->bsf ? p->out->size : pkt->len;
+    p->hi = (struct esplus_hdr_info){0};
     if (p->hdr10p)
-        p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len);
+        p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len, &p->hi);
 }
 
 static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
@@ -119,6 +129,8 @@ static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
     const void *data = p->send;
     int len = p->send_len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    if (p->hi.t35)
+        return esplus_submit_hdr(p->esplus, data, len, pts, pkt->duration, &p->hi);
     return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
 }
 
@@ -172,6 +184,26 @@ static void emit_gl(struct mp_filter *f, struct esplus_frame *fr)
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
 }
 
+// The black stand-in picture (no TV buffer: the GL mapper draws nothing new).
+static void emit_placeholder(struct mp_filter *f, double pts)
+{
+    struct priv *p = f->priv;
+
+    struct esplus_frame *keep = talloc_zero(NULL, struct esplus_frame);
+    keep->pts = pts;
+    struct mp_image t = {0};
+    mp_image_set_params(&t, &p->params);
+    t.planes[3] = (void *)keep;
+    struct mp_image *mpi = mp_image_new_custom_ref(&t, keep, release_gl);
+    if (!mpi) {
+        talloc_free(keep);
+        return;
+    }
+    mpi->pts = pts;
+    mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
+    MP_VERBOSE(p, "stand-in picture at %.3f so mpv starts its audio\n", pts);
+}
+
 // Feed packets whenever the TV takes them (its buffer says when it is full),
 // and output each frame it hands back as mpv asks for one.
 static void process_gl(struct mp_filter *f)
@@ -182,8 +214,19 @@ static void process_gl(struct mp_filter *f)
 
     if (mp_pin_in_needs_data(f->ppins[1])) {
         struct esplus_frame fr;
-        if (esplus_frame_pop(p->esplus, &fr)) {
-            emit_gl(f, &fr);
+        if (p->ph_ready) {
+            p->ph_ready = false;
+            p->ph_out = true;
+            emit_placeholder(f, p->ph_pts);
+            mp_filter_internal_mark_progress(f);
+        } else if (esplus_frame_pop(p->esplus, &fr)) {
+            if (p->ph_out && fr.pts <= p->ph_pts) {
+                esplus_frame_release(&fr);   // at or before the stand-in's time
+                mp_filter_internal_mark_progress(f);
+            } else {
+                p->ph_out = false;
+                emit_gl(f, &fr);
+            }
         } else if (p->eos_sent && esplus_video_eos(p->esplus)) {
             p->eos_sent = false;
             mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
@@ -229,6 +272,15 @@ static void process_gl(struct mp_filter *f)
         }
         p->held = pkt;
         take(p, pkt);
+        if (p->ph_due) {
+            double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
+            p->ph_due = false;
+            if (pts != MP_NOPTS_VALUE) {
+                p->ph_pts = pts;
+                p->ph_ready = true;
+                mp_filter_internal_mark_progress(f);
+            }
+        }
     }
 
     switch (submit(p, p->held)) {
@@ -326,6 +378,8 @@ static void reset(struct mp_filter *f)
     p->eof = false;
     p->eos_sent = false;
     p->need_keyframe = true;
+    p->ph_due = p->gl;
+    p->ph_ready = p->ph_out = false;
     if (p->bsf)
         av_bsf_flush(p->bsf);
     esplus_flush(p->esplus, ESPLUS_VIDEO);
@@ -515,6 +569,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
                 "mpv does not draw this video\n");
         gl = p->gl = false;
     }
+    p->ph_due = gl;
 
     p->params = (struct mp_image_params){
         .imgfmt = gl ? IMGFMT_ESPLUS_GL : IMGFMT_ESPLUS,

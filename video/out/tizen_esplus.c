@@ -1,6 +1,8 @@
 #include <dlfcn.h>
 #include <math.h>
+#include <assert.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -41,6 +43,27 @@ typedef struct {
     uint32_t hdr10p_size;
     void *hdr10p;
 } es_packet;
+
+// esplusplayer_matroska_color (S95C libesplusplayer: convert_espacket_ copies
+// 144 bytes; GetStringFromMatroskaColor prints the fields in this order, the
+// last one isHDR10p). Matroska Colour element codes and doubles.
+typedef struct {
+    uint32_t matrix_coefficients, bits_per_channel;
+    uint32_t chroma_subsampling_horz, chroma_subsampling_vert;
+    uint32_t cb_subsampling_horz, cb_subsampling_vert;
+    uint32_t chroma_siting_horz, chroma_siting_vert;
+    uint32_t range, transfer_characteristics, primaries;
+    uint32_t max_cll, max_fall;
+    double rx, ry, gx, gy, bx, by, wx, wy;
+    double luminance_max, luminance_min;
+    uint32_t is_hdr10p;
+} es_matroska_color;
+static_assert(offsetof(es_matroska_color, rx) == 56, "matroska colour layout");
+static_assert(offsetof(es_matroska_color, is_hdr10p) == 136, "matroska colour layout");
+static_assert(sizeof(es_matroska_color) == 144, "matroska colour size");
+#if UINTPTR_MAX == 0xffffffff
+static_assert(sizeof(es_packet) == 48, "es_packet size (32-bit ARM)");
+#endif
 
 typedef struct {
     const char *codec_data;
@@ -131,6 +154,11 @@ struct esplus {
     // mpv seeked (the app's jump to the saved point) while the TV was still
     // preparing: the TV still starts at 0, so it seeks once it is prepared.
     bool seek_after_prepare;
+    // set_audio_stream_info refused while the TV was set up (track change).
+    bool audio_lost;
+    // HDR10+ from Dolby Vision: the colour info (isHDR10p) went with a packet
+    // since the last setup or flush.
+    bool color_sent;
     // The audio format given to the TV (esplus_audio_open).
     int audio_ch, audio_bits, audio_rate;
     // submit_packet runs without `lock` (it may block). Anything that changes
@@ -337,7 +365,11 @@ static void on_prepared(bool ok, void *ud)
     struct esplus *e = ud;
     mp_verbose(e->log, "prepare done ok=%d (thread %lu)\n", ok, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->prepare_result, ok ? 1 : -1);
-    if (!ok && e->configured[ESPLUS_AUDIO] &&
+    if (!ok && e->audio_lost) {
+        // The audio track changed while the TV prepared: not the format, not
+        // the video (Nuvio reopens on the audio line already logged).
+        mp_err(e->log, "prepare failed after the audio track change\n");
+    } else if (!ok && e->configured[ESPLUS_AUDIO] &&
         (e->audio_ch > 2 || e->audio_bits != 16 || e->audio_rate != 48000)) {
         // More than stereo S16 first: step the audio down before blaming the
         // video. Nuvio reads this line and reopens at the same point.
@@ -766,6 +798,8 @@ static void teardown(struct esplus *e)
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
     e->seek_after_prepare = false;
+    e->audio_lost = false;
+    e->color_sent = false;
     e->offset_logged = false;
     e->probe_win_t = 0;
     e->st_t = 0;
@@ -1083,6 +1117,14 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
     };
     if (fn.set_audio_stream_info(e->h, &ai)) {
         MP_ERR(e, "set_audio_stream_info failed (%d Hz, %d ch, %d-bit)\n", rate, channels, bits);
+        if (e->preparing || e->prepared) {
+            // An audio track change after the TV was set up (S95C: refused while
+            // it prepares). Nuvio reads this line and reopens the file at the
+            // same point with the new track.
+            e->audio_lost = true;
+            MP_ERR(e, "the TV did not take the new audio track while %s: reopen needed\n",
+                   e->prepared ? "playing" : "getting ready");
+        }
         goto done;
     }
     e->audio_ch = channels;
@@ -1180,9 +1222,9 @@ void esplus_poll(struct esplus *e)
     mp_mutex_unlock(&lock);
 }
 
-enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
-                                 const void *data, int len, double pts,
-                                 double duration)
+static enum esplus_submit submit_ex(struct esplus *e, enum esplus_stream type,
+                                    const void *data, int len, double pts,
+                                    double duration, const struct esplus_hdr_info *hi)
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
@@ -1212,6 +1254,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             goto done;
         }
         e->seek_pending = false;
+        e->color_sent = false;
     }
     res = ESPLUS_AGAIN;
     if (!atomic_load(&e->ready[type]))
@@ -1221,6 +1264,9 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     bool serial = e->serial;
     if (serial)
         e->inflight++;
+    bool send_color = hi && type == ESPLUS_VIDEO && !e->color_sent;
+    if (send_color)
+        e->color_sent = true;
     mp_mutex_unlock(&lock);
 
     es_packet pkt = {
@@ -1230,6 +1276,29 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         .pts = pts > 0 ? llrint(pts * 1e3) : 0,
         .duration = duration > 0 ? llrint(duration * 1e3) : 0,
     };
+    es_matroska_color mc;
+    if (send_color) {
+        // HDR10 base (BT.2020, PQ, 10-bit 4:2:0, limited range) flagged HDR10+.
+        mc = (es_matroska_color){
+            .matrix_coefficients = 9, .bits_per_channel = 10,
+            .chroma_subsampling_horz = 1, .chroma_subsampling_vert = 1,
+            .range = 1, .transfer_characteristics = 16, .primaries = 9,
+            .max_cll = hi->max_cll, .max_fall = hi->max_fall,
+            .rx = 0.708, .ry = 0.292, .gx = 0.170, .gy = 0.797,
+            .bx = 0.131, .by = 0.046, .wx = 0.3127, .wy = 0.3290,
+            .luminance_max = hi->lum_max > 0 ? hi->lum_max : 1000,
+            .luminance_min = hi->lum_max > 0 ? hi->lum_min : 0.005,
+            .is_hdr10p = 1,
+        };
+        pkt.matroska_color = &mc;
+        MP_INFO(e, "HDR10+: colour info to the TV with the HDR10+ flag (mastering %.0f / %.4f "
+                "nits, MaxCLL %u, MaxFALL %u)\n", mc.luminance_max, mc.luminance_min,
+                mc.max_cll, mc.max_fall);
+    }
+    if (hi && hi->t35 && hi->t35_len > 0) {
+        pkt.hdr10p = (void *)hi->t35;
+        pkt.hdr10p_size = hi->t35_len;
+    }
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
@@ -1250,6 +1319,20 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
 done:
     mp_mutex_unlock(&lock);
     return res;
+}
+
+enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
+                                 const void *data, int len, double pts,
+                                 double duration)
+{
+    return submit_ex(e, type, data, len, pts, duration, NULL);
+}
+
+enum esplus_submit esplus_submit_hdr(struct esplus *e, const void *data, int len,
+                                     double pts, double duration,
+                                     const struct esplus_hdr_info *hi)
+{
+    return submit_ex(e, ESPLUS_VIDEO, data, len, pts, duration, hi);
 }
 
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type)

@@ -56,6 +56,20 @@ void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                                  const void *data, int len, double pts,
                                  double duration);
+
+// HDR10+ from Dolby Vision, through the player's own HDR10+ input: each
+// packet's hdr10p field (the ITU-T T.35 bytes, as a Matroska BlockAdditional;
+// the library attaches them to the frame as matroska_blockadditional_info)
+// and, once per setup or seek, the colour info with isHDR10p set.
+struct esplus_hdr_info {
+    const uint8_t *t35;     // country code 0xB5 first; NULL: none for this picture
+    int t35_len;
+    double lum_max, lum_min;            // mastering display, nits (0: unknown)
+    unsigned max_cll, max_fall;
+};
+enum esplus_submit esplus_submit_hdr(struct esplus *e, const void *data, int len,
+                                     double pts, double duration,
+                                     const struct esplus_hdr_info *hi);
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type);
 
 void esplus_flush(struct esplus *e, enum esplus_stream type);

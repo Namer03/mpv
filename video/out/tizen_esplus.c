@@ -224,6 +224,13 @@ struct esplus {
     int st_in, st_out, st_drop_seek, st_drop_full, st_ret, st_out_win, st_in_win;
     int64_t st_t;
     uint64_t st_last_pts;
+    // Pictures out of order on screen with the TV's own buffers (S95C, Love
+    // is War, 2026-12-08): either the TV hands frames back in decode order, or
+    // it writes a new picture into a buffer mpv still shows. Counted apart.
+    uint64_t st_prev_pts;
+    int st_back, st_reuse, st_logged;
+    void *held_surf[ESPLUS_FQ];
+    int held_n;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -581,6 +588,26 @@ static void on_frame_gl(const void *pkt, void *ud)
                 surf ? "with a surface" : "NO surface",
                 (w[0] | ((uint64_t)w[1] << 32)) / 1e3, e->started);
     }
+    if (surf) {
+        uint64_t pts = w[0] | ((uint64_t)w[1] << 32);
+        bool back = e->st_in > 1 && pts < e->st_prev_pts;
+        bool reuse = false;
+        for (int i = 0; i < e->held_n; i++)
+            reuse |= e->held_surf[i] == surf;
+        for (int i = 0; i < e->fq_n; i++)
+            reuse |= e->fq[i].surf == surf;
+        e->st_back += back;
+        e->st_reuse += reuse;
+        if ((back || reuse) && e->st_logged < 8) {
+            e->st_logged++;
+            MP_INFO(e, "mpv video: frame pts %.3f after %.3f%s%s (surface %p, %d held)\n",
+                    pts / 1e3, e->st_prev_pts / 1e3,
+                    back ? ": OLDER than the one before" : "",
+                    reuse ? ": its buffer is still held by mpv or queued" : "",
+                    surf, e->held_n);
+        }
+        e->st_prev_pts = pts;
+    }
     if (!surf) {
         e->st_drop_full++;
     } else if (e->seek_pending) {
@@ -668,6 +695,8 @@ bool esplus_frame_pop(struct esplus *e, struct esplus_frame *f)
         };
         e->gl_held++;
         e->st_out++;
+        if (e->held_n < ESPLUS_FQ)
+            e->held_surf[e->held_n++] = q.surf;
         got = true;
     }
     mp_mutex_unlock(&e->fq_lock);
@@ -696,6 +725,12 @@ void esplus_frame_release(struct esplus_frame *f)
     mp_mutex_lock(&e->fq_lock);
     e->gl_held--;
     e->st_ret++;
+    for (int i = 0; i < e->held_n; i++) {
+        if (e->held_surf[i] == f->surf) {
+            e->held_surf[i] = e->held_surf[--e->held_n];
+            break;
+        }
+    }
     mp_mutex_unlock(&e->fq_lock);
     f->e = NULL;
     esplus_put(e);
@@ -722,9 +757,11 @@ static void gl_report(struct esplus *e, int64_t now)
     int in = e->st_in - e->st_in_win, out = e->st_out - e->st_out_win;
     MP_INFO(e, "mpv video: %d frames in (%.1f fps), %d to mpv, %d back to the "
             "TV; dropped %d at seeks, %d no room; queued %d, held by mpv %d; "
-            "newest frame %+lld ms vs playing time\n",
+            "newest frame %+lld ms vs playing time; %d older than the one "
+            "before, %d into a buffer mpv still held\n",
             in, in / secs, out, e->st_ret, e->st_drop_seek, e->st_drop_full,
-            e->fq_n, e->gl_held, (long long)e->st_last_pts - (long long)ms);
+            e->fq_n, e->gl_held, (long long)e->st_last_pts - (long long)ms,
+            e->st_back, e->st_reuse);
     e->st_in_win = e->st_in;
     e->st_out_win = e->st_out;
     mp_mutex_unlock(&e->fq_lock);
@@ -820,6 +857,8 @@ static void teardown(struct esplus *e)
     mp_mutex_lock(&e->fq_lock);
     e->st_in = e->st_out = e->st_drop_seek = e->st_drop_full = 0;
     e->st_ret = e->st_in_win = e->st_out_win = 0;
+    e->st_prev_pts = 0;
+    e->st_back = e->st_reuse = e->st_logged = e->held_n = 0;
     mp_mutex_unlock(&e->fq_lock);
     atomic_store(&e->eos_seen, false);
     mp_mutex_lock(&e->probe_lock);

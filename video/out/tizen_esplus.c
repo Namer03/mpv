@@ -1177,14 +1177,19 @@ static void read_switches(struct esplus *e)
     // (owner's tester, 07/12/2026); copy and scale are the fallbacks.
     e->glbuf = gb && !strcmp(gb, "copy") ? FRAME_BUFFER_COPY :
                gb && !strcmp(gb, "scale") ? FRAME_BUFFER_SCALE : FRAME_BUFFER_REFERENCE;
-    // Copy the TV's own buffers on arrival (MPV_ESPLUS_GLCOPY=0: draw them
-    // in place, as before; judders where the TV writes into a shown buffer).
+    // CPU copy of the TV's own buffers on arrival: off unless
+    // MPV_ESPLUS_GLCOPY=1. On the S95C (Tizen 9, 08/12/2026) reading the
+    // mapped buffer crashed the app on the first frame (SIGSEGV on the
+    // player's render_thread right after "-> copying", Y stride 3840 for a
+    // 1920 wide picture). The TV's own copy mode (MPV_ESPLUS_GLBUF=copy,
+    // Settings "mpv draws (TV copies)") is the safe way to own the frames.
     const char *gc = getenv("MPV_ESPLUS_GLCOPY");
     e->glcopy = e->gl && e->glbuf == FRAME_BUFFER_REFERENCE &&
-                !(gc && !strcmp(gc, "0")) && tbm.map && tbm.unmap;
+                gc && !strcmp(gc, "1") && tbm.map && tbm.unmap;
     if (e->gl && e->glbuf == FRAME_BUFFER_REFERENCE && !e->glcopy)
         MP_INFO(e, "mpv video: the TV's buffers are drawn in place (%s)\n",
-                tbm.map && tbm.unmap ? "MPV_ESPLUS_GLCOPY=0" : "no tbm_surface_map");
+                tbm.map && tbm.unmap ? "CPU copy off; MPV_ESPLUS_GLCOPY=1 turns it on"
+                                     : "no tbm_surface_map");
     e->gl_w = gl_size_w;
     e->gl_h = gl_size_h;
     if (e->gl)

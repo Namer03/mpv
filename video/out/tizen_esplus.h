@@ -41,7 +41,13 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h);
 void esplus_expect(enum esplus_stream type, bool expected);
 
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info);
-bool esplus_audio_open(struct esplus *e, int rate, int channels);
+// bits: 16 (PCM S16LE) or 32 (PCM S32LE: 24-bit lossless audio, unpacked).
+bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits);
+// Multichannel PCM ladder (MPV_ESPLUS_AUDIO=surround): the most channels and
+// bits the TV has not refused yet in this process. A prepare that fails with
+// more than stereo S16 steps it down and logs "the TV refused this audio"
+// (Nuvio reopens at the same point).
+void esplus_audio_limits(int *max_channels, int *bits);
 void esplus_close(struct esplus *e, enum esplus_stream type);
 
 void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,

@@ -19,8 +19,17 @@ enum {
     SUBMIT_FULL = 3,
     SUBMIT_SUCCESS = 4,
     BUFFER_UNDERRUN = 0,
+    // esplusplayer_audio_mime_type (checked in the S95C's libesplusplayer:
+    // AudioStream::SetMimeType_ gives 8 signed 16-bit LE, 16 signed 32-bit LE).
     PCM_S16LE = 8,
+    PCM_S32LE = 16,
 };
+
+// Multichannel PCM ladder: each step is tried until the TV prepares with it.
+static const struct { int ch, bits; } audio_ladder[] = {
+    {8, 32}, {6, 32}, {6, 16}, {2, 16},
+};
+static atomic_int audio_level;   // for the life of the process
 
 typedef struct {
     uint32_t type;
@@ -119,6 +128,11 @@ struct esplus {
     bool configured[2];
     bool preparing, prepared, started, play, paused;
     bool seek_pending;
+    // mpv seeked (the app's jump to the saved point) while the TV was still
+    // preparing: the TV still starts at 0, so it seeks once it is prepared.
+    bool seek_after_prepare;
+    // The audio format given to the TV (esplus_audio_open).
+    int audio_ch, audio_bits, audio_rate;
     // submit_packet runs without `lock` (it may block). Anything that changes
     // the player under it (seek, deactivate, stop/close/destroy) first waits
     // until no submit is in flight: plyn's verified Tizen 9 sink does every
@@ -323,11 +337,26 @@ static void on_prepared(bool ok, void *ud)
     struct esplus *e = ud;
     mp_verbose(e->log, "prepare done ok=%d (thread %lu)\n", ok, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->prepare_result, ok ? 1 : -1);
-    if (!ok) {
+    if (!ok && e->configured[ESPLUS_AUDIO] && (e->audio_ch > 2 || e->audio_bits != 16)) {
+        // More than stereo S16 first: step the audio down before blaming the
+        // video. Nuvio reads this line and reopens at the same point.
+        int lv = atomic_load(&audio_level);
+        int n = MP_ARRAY_SIZE(audio_ladder);
+        while (lv < n - 1 && audio_ladder[lv].ch >= e->audio_ch &&
+               audio_ladder[lv].bits >= e->audio_bits)
+            lv++;
+        atomic_store(&audio_level, lv);
+        mp_err(e->log, "prepare failed: the TV refused this audio (%d channels, %d-bit, %d Hz); "
+               "next: up to %d channels, %d-bit\n", e->audio_ch, e->audio_bits, e->audio_rate,
+               audio_ladder[lv].ch, audio_ladder[lv].bits);
+    } else if (!ok) {
         // Nuvio reads this line: with video, it reopens the file with mpv
         // decoding the video itself (MPV_ESPLUS_VIDEO=soft).
         mp_err(e->log, "prepare failed%s\n",
                e->configured[ESPLUS_VIDEO] ? ": the TV refused this video" : "");
+    } else if (e->configured[ESPLUS_AUDIO]) {
+        mp_info(e->log, "audio to the TV: %d channels, %d-bit PCM, %d Hz\n",
+                e->audio_ch, e->audio_bits, e->audio_rate);
     }
     wake(e, -1);
 }
@@ -735,6 +764,7 @@ static void teardown(struct esplus *e)
     fn.destroy(e->h);
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
+    e->seek_after_prepare = false;
     e->offset_logged = false;
     e->probe_win_t = 0;
     e->st_t = 0;
@@ -1031,22 +1061,34 @@ done:
     return ok;
 }
 
-bool esplus_audio_open(struct esplus *e, int rate, int channels)
+void esplus_audio_limits(int *max_channels, int *bits)
+{
+    int lv = atomic_load(&audio_level);
+    *max_channels = audio_ladder[lv].ch;
+    *bits = audio_ladder[lv].bits;
+}
+
+bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
 {
     mp_mutex_lock(&lock);
     bool ok = false;
     if (!ensure_open(e))
         goto done;
     es_audio_info ai = {
-        .mime_type = PCM_S16LE,
-        .bitrate = rate * channels * 16,
+        .mime_type = bits == 32 ? PCM_S32LE : PCM_S16LE,
+        .bitrate = rate * channels * bits,
         .channels = channels,
         .sample_rate = rate,
     };
     if (fn.set_audio_stream_info(e->h, &ai)) {
-        MP_ERR(e, "set_audio_stream_info failed (%d Hz, %d ch)\n", rate, channels);
+        MP_ERR(e, "set_audio_stream_info failed (%d Hz, %d ch, %d-bit)\n", rate, channels, bits);
         goto done;
     }
+    e->audio_ch = channels;
+    e->audio_bits = bits;
+    e->audio_rate = rate;
+    if (channels > 2 || bits != 16)
+        MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     if (e->prepared && fn.activate(e->h, ESPLUS_AUDIO))
         MP_ERR(e, "could not activate the audio stream\n");
     e->configured[ESPLUS_AUDIO] = true;
@@ -1096,6 +1138,11 @@ static void advance(struct esplus *e)
             MP_INFO(e, "mpv video: TV player prepared, %d frame(s) handed back so far\n", in);
         } else {
             MP_VERBOSE(e, "prepared\n");
+        }
+        if (e->seek_after_prepare) {
+            e->seek_after_prepare = false;
+            e->seek_pending = true;
+            MP_INFO(e, "mpv seeked while the TV was preparing: the TV seeks now\n");
         }
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
@@ -1217,6 +1264,8 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     mp_mutex_lock(&lock);
     if (e->h && e->prepared)
         e->seek_pending = true;
+    else if (e->h && e->preparing)
+        e->seek_after_prepare = true;
     atomic_store(&e->eos_seen, false);
     if (e->gl)
         gl_drop_queue(e, true);

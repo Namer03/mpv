@@ -1,4 +1,6 @@
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "audio/aframe.h"
 #include "audio/format.h"
@@ -65,12 +67,30 @@ static int init(struct ao *ao)
 {
     struct priv *p = ao->priv;
 
-    ao->format = AF_FORMAT_S16;
-    ao->samplerate = 48000;
+    // MPV_ESPLUS_AUDIO=surround (Nuvio's "Surround (lossless)"): mpv decodes
+    // (TrueHD and DTS-HD MA losslessly) and the TV gets up to 7.1 PCM, 24-bit
+    // in 32, at the track's own rate; anything else: stereo S16 at 48 kHz.
+    const char *mode = getenv("MPV_ESPLUS_AUDIO");
+    bool surround = mode && !strcmp(mode, "surround");
+    int max_ch = 2, bits = 16;
+    if (surround)
+        esplus_audio_limits(&max_ch, &bits);
+    int rate = ao->samplerate;
+    if (!surround || (rate != 44100 && rate != 48000 && rate != 96000))
+        rate = 48000;
+
     struct mp_chmap_sel sel = {0};
+    static const char *const maps[] = {"7.1", "5.1(side)", "5.1"};
+    for (int n = 0; n < MP_ARRAY_SIZE(maps); n++) {
+        struct mp_chmap m;
+        if (mp_chmap_from_str(&m, bstr0(maps[n])) && m.num <= max_ch)
+            mp_chmap_sel_add_map(&sel, &m);
+    }
     mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
     if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, false))
         return -1;
+    ao->format = bits == 32 ? AF_FORMAT_S32 : AF_FORMAT_S16;
+    ao->samplerate = rate;
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
 
@@ -78,7 +98,18 @@ static int init(struct ao *ao)
     if (!p->esplus)
         return -1;
     esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, wakeup, ao);
-    if (!esplus_audio_open(p->esplus, ao->samplerate, ao->channels.num)) {
+    bool ok = esplus_audio_open(p->esplus, ao->samplerate, ao->channels.num, bits);
+    if (!ok && (ao->channels.num > 2 || bits != 16 || rate != 48000)) {
+        // Refused at once (not at prepare): plain stereo as before.
+        MP_WARN(ao, "the TV refused %d channels %d-bit %d Hz: stereo 16-bit 48 kHz\n",
+                ao->channels.num, bits, rate);
+        ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
+        ao->format = AF_FORMAT_S16;
+        ao->samplerate = 48000;
+        ao->device_buffer = BUFFER_SECS * ao->samplerate;
+        ok = esplus_audio_open(p->esplus, 48000, 2, 16);
+    }
+    if (!ok) {
         esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, NULL, NULL);
         esplus_put(p->esplus);
         p->esplus = NULL;

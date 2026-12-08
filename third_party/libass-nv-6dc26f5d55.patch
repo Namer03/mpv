@@ -13,6 +13,18 @@ index c42f8f5..d16b077 100644
  #elif ARCH_AARCH64 || (defined(__arm__) && defined(__ARM_NEON))
      { "NEON",               "neon",      ASS_CPU_FLAG_ARM_NEON },
  #endif
+diff --git a/libass/Makefile_library.am b/libass/Makefile_library.am
+index ec7bff9..cc84f3d 100644
+--- a/libass/Makefile_library.am
++++ b/libass/Makefile_library.am
+@@ -16,6 +16,7 @@ libass_libass_internal_la_SOURCES = \
+     libass/ass_cache_template.h libass/ass_cache.h libass/ass_cache.c \
+     libass/ass_font.h libass/ass_font.c \
+     libass/ass_fontselect.h libass/ass_fontselect.c \
++    libass/ass_android.h libass/ass_android.c \
+     libass/ass_parse.h libass/ass_parse.c \
+     libass/ass_shaper.h libass/ass_shaper.c \
+     libass/ass_outline.h libass/ass_outline.c \
 diff --git a/libass/arm/neon32.c b/libass/arm/neon32.c
 new file mode 100644
 index 0000000..e656db7
@@ -1215,12 +1227,16 @@ index 851ca7c..d448cce 100644
  
 diff --git a/libass/ass_android.c b/libass/ass_android.c
 new file mode 100644
-index 0000000..ab9c9f7
+index 0000000..213a505
 --- /dev/null
 +++ b/libass/ass_android.c
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,230 @@
 +#include "config.h"
 +#include "ass_compat.h"
++
++#include "ass_android.h"
++
++#ifdef ASS_ANDROID_FONTS
 +
 +#include <dlfcn.h>
 +#include <stdio.h>
@@ -1443,19 +1459,25 @@ index 0000000..ab9c9f7
 +        free(p);
 +    return provider;
 +}
++
++#endif /* ASS_ANDROID_FONTS */
 diff --git a/libass/ass_android.h b/libass/ass_android.h
 new file mode 100644
-index 0000000..ac7f22a
+index 0000000..bceea93
 --- /dev/null
 +++ b/libass/ass_android.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,19 @@
 +#ifndef ASS_ANDROID_H
 +#define ASS_ANDROID_H
 +
 +#include "ass_types.h"
 +#include "ass_fontselect.h"
 +
-+#ifdef __ANDROID__
++/* The Android font provider (NDK AFontMatcher): on any Android build unless
++ * ASS_NO_ANDROID_FONTS is defined (an app that brings its own fonts and wants
++ * no system matching, e.g. Nuvio's C engine). */
++#if defined(__ANDROID__) && !defined(ASS_NO_ANDROID_FONTS)
++#define ASS_ANDROID_FONTS 1
 +
 +ASS_FontProvider *
 +ass_android_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
@@ -1596,7 +1618,7 @@ index dc91e94..59fe441 100644
      GENERIC(int, margin_r)
      GENERIC(int, margin_v)
 diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
-index ec566a8..4c382bd 100644
+index ec566a8..d50241c 100644
 --- a/libass/ass_fontselect.c
 +++ b/libass/ass_fontselect.c
 @@ -43,6 +43,7 @@
@@ -1623,7 +1645,7 @@ index ec566a8..4c382bd 100644
  #endif
      },
  #endif
-+#ifdef __ANDROID__
++#ifdef ASS_ANDROID_FONTS
 +    { ASS_FONTPROVIDER_ANDROID,         &ass_android_add_provider,      "android"},
 +#endif
  #ifdef CONFIG_FONTCONFIG

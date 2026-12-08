@@ -143,10 +143,29 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-fetch libass https://github.com/KhooLy/libass.git 8b52f5d3534be36367becd7fcd851e5836905748
+# The same libass as ci/tizen/build.sh: mpvNova-libass (Laskco) 6dc26f5d55 +
+# third_party/libass-nv-6dc26f5d55.patch (Nuvio's libass-nv, KhooLy/libass's
+# stateless renderer, parser fast path and Android font provider). As in
+# Nuvio's Android build: armv7 uses mpvNova's NEON intrinsics engine (asm
+# off), arm64 libass's own aarch64 asm; ASS_EVENT_THREADS = mpvNova's event
+# threads. Keyed to the patch like the Tizen build.
+lapatch=libass-nv-6dc26f5d55.patch
+lakey=$(sha256sum "$src/third_party/$lapatch" | cut -c1-16)
+if [ "$(cat "$work/libass/.key" 2>/dev/null)" != "$lakey" ]; then
+    rm -rf "$work/libass"
+fi
+fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
+echo "$lakey" > "$work/libass/.key"
+ass_asm=enabled
+ass_cflags="-fPIC -DASS_EVENT_THREADS"
+if [ "$family" = arm ]; then
+    ass_asm=disabled
+    ass_cflags="$ass_cflags -mfpu=neon -DASS_NV_ARMV7_NOVA=1"
+fi
 meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
-    -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
-    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false
+    -Dlibunibreak=disabled -Dasm=$ass_asm -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
+    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
+    "-Dc_args=$ass_cflags"
 
 fetch libplacebo https://github.com/haasn/libplacebo.git master
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \

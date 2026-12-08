@@ -308,6 +308,10 @@ typedef struct stream {
     int (*control)(struct stream *s, int cmd, void *arg);
     // Close
     void (*close)(struct stream *s);
+    // Optional observer of every byte read from the source, with its absolute
+    // position (the embedding app's MPV_STREAM_TAP; demux_open_url sets it on
+    // the top-level stream only). Must not block.
+    void (*tap)(int64_t pos, const void *buf, int len);
 
     int64_t pos;
     int eof; // valid only after read calls that returned a short result

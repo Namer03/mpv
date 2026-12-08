@@ -57,6 +57,9 @@
 #include "sub/dec_sub.h"
 #include "external_files.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 
 #include "core.h"
 #include "command.h"
@@ -2032,6 +2035,14 @@ static void play_current_file(struct MPContext *mpctx)
 
     update_playback_speed(mpctx);
 
+#if HAVE_TIZEN_ESPLUS
+    // The TV's player prepares once, for the streams it was told about. When
+    // mpv draws the video, vd_esplus starts feeding before the audio decoder
+    // exists: say now whether audio is coming, or the TV prepares video-only
+    // and never finishes once audio joins (S95C 07/12/2026). The audio
+    // decoder's own init corrects this if it fails.
+    esplus_expect(ESPLUS_AUDIO, !!mpctx->current_track[0][STREAM_AUDIO]);
+#endif
     reinit_video_chain(mpctx);
     reinit_audio_chain(mpctx);
     reinit_sub_all(mpctx);

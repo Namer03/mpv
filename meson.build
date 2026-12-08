@@ -1433,7 +1433,8 @@ if features['tizen-esplus']
                      'video/decode/vd_esplus.c',
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/hwdec/hwdec_esplus_gl.c',
-                     'video/out/tizen_esplus.c')
+                     'video/out/tizen_esplus.c',
+                     'video/out/tizen_hdr10plus.c')
 endif
 
 android_media_ndk = get_option('android-media-ndk').require(

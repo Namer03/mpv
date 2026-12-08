@@ -323,8 +323,12 @@ static void on_prepared(bool ok, void *ud)
     struct esplus *e = ud;
     mp_verbose(e->log, "prepare done ok=%d (thread %lu)\n", ok, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->prepare_result, ok ? 1 : -1);
-    if (!ok)
-        mp_err(e->log, "prepare failed\n");
+    if (!ok) {
+        // Nuvio reads this line: with video, it reopens the file with mpv
+        // decoding the video itself (MPV_ESPLUS_VIDEO=soft).
+        mp_err(e->log, "prepare failed%s\n",
+               e->configured[ESPLUS_VIDEO] ? ": the TV refused this video" : "");
+    }
     wake(e, -1);
 }
 
@@ -502,7 +506,11 @@ static void on_frame_gl(const void *pkt, void *ud)
     void *surf = probe_surface(w, &at);
     bool keep = false;
     mp_mutex_lock(&e->fq_lock);
-    e->st_in++;
+    if (!e->st_in++) {
+        MP_INFO(e, "mpv video: first frame from the TV (%s, pts %.3f s, started %d)\n",
+                surf ? "with a surface" : "NO surface",
+                (w[0] | ((uint64_t)w[1] << 32)) / 1e3, e->started);
+    }
     if (!surf) {
         e->st_drop_full++;
     } else if (e->seek_pending) {
@@ -730,6 +738,10 @@ static void teardown(struct esplus *e)
     e->offset_logged = false;
     e->probe_win_t = 0;
     e->st_t = 0;
+    mp_mutex_lock(&e->fq_lock);
+    e->st_in = e->st_out = e->st_drop_seek = e->st_drop_full = 0;
+    e->st_ret = e->st_in_win = e->st_out_win = 0;
+    mp_mutex_unlock(&e->fq_lock);
     atomic_store(&e->eos_seen, false);
     mp_mutex_lock(&e->probe_lock);
     e->probe_tested = false;
@@ -1076,18 +1088,37 @@ static void advance(struct esplus *e)
         return;
     apply_roi(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {
-        MP_VERBOSE(e, "prepared\n");
         e->prepared = true;
+        if (e->gl) {
+            mp_mutex_lock(&e->fq_lock);
+            int in = e->st_in;
+            mp_mutex_unlock(&e->fq_lock);
+            MP_INFO(e, "mpv video: TV player prepared, %d frame(s) handed back so far\n", in);
+        } else {
+            MP_VERBOSE(e, "prepared\n");
+        }
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
-    if (e->prepared && play && !e->started) {
+    // mpv draws the video: mpv starts its audio (and so asks the TV to play)
+    // only once it has a first picture, and the TV may hand pictures back
+    // only while it plays. Start the TV as soon as it is prepared.
+    bool for_frame = e->gl && !play;
+    if (e->prepared && (play || for_frame) && !e->started) {
         if (fn.start(e->h)) {
             MP_ERR(e, "start failed\n");
             atomic_store(&e->failed, true);
             return;
         }
         e->started = true;
-        MP_VERBOSE(e, "started\n");
+        if (for_frame) {
+            mp_mutex_lock(&e->fq_lock);
+            int in = e->st_in;
+            mp_mutex_unlock(&e->fq_lock);
+            MP_INFO(e, "mpv video: TV player started before mpv's play, for the first "
+                    "picture (%d frame(s) so far)\n", in);
+        } else {
+            MP_VERBOSE(e, "started\n");
+        }
         if (e->paused)
             fn.pause(e->h);
     }

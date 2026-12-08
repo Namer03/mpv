@@ -80,10 +80,28 @@ cmake_dep() {
     touch "$work/$name/.done"
 }
 
-fetch mbedtls https://github.com/Mbed-TLS/mbedtls.git v3.6.4
+# mbedTLS with its Armv8 AES path (AES + PMULL for AES-GCM). FFmpeg reads https
+# on mpv's demux thread, and in plain C that thread capped a 100 Mbit/s remux
+# at the file's own bitrate: no read-ahead, buffering (S95C, 2026-12-08).
+# Only aesce.c is built for Armv8 + crypto; aes.c and gcm.c stay Armv7 and call
+# it only when the kernel reports AES (getauxval), so Armv7 CPUs keep plain C.
+# MBEDTLS_ARCH_IS_ARMV8_A makes aes.c/gcm.c compile those calls; the sysroot's
+# headers lack AT_HWCAP2. The directory name keeps an older build from being
+# reused (its .done would skip this one).
+fetch mbedtls-ce https://github.com/Mbed-TLS/mbedtls.git v3.6.4
+grep -q "nuvio-aesce" "$work/mbedtls-ce/library/CMakeLists.txt" || cat >> "$work/mbedtls-ce/library/CMakeLists.txt" <<'AESCE'
+# nuvio-aesce: Armv8 crypto only for the AES/PMULL code (see ci/tizen/build.sh).
+set_source_files_properties(aesce.c PROPERTIES COMPILE_OPTIONS
+    "-march=armv8-a+crypto;-mfpu=crypto-neon-fp-armv8;-DAT_HWCAP2=26")
+AESCE
 # gcc 14 (webOS buildroot) raises a false -Warray-bounds in ctr_drbg.c, and
 # mbedTLS makes warnings fatal by default.
-cmake_dep mbedtls -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DMBEDTLS_FATAL_WARNINGS=OFF
+cmake_dep mbedtls-ce -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DMBEDTLS_FATAL_WARNINGS=OFF \
+    "-DCMAKE_C_FLAGS=$arch_flags -DMBEDTLS_ARCH_IS_ARMV8_A"
+if ! ${cross}objdump -d "$work/mbedtls-ce/build/library/libmbedcrypto.a" 2>/dev/null | grep -q "aese"; then
+    echo "mbedTLS built without its Armv8 AES code (aesce.c)" >&2
+    exit 1
+fi
 
 fetch libxml2 https://gitlab.gnome.org/GNOME/libxml2.git v2.14.5
 cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
@@ -173,6 +191,9 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
     -Dandroid-media-ndk=disabled -Dtizen-esplus=enabled -Dcuda-hwaccel=disabled -Dcuda-interop=disabled \
     -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled \
     "-Dc_link_args=-L$prefix/lib -Wl,--exclude-libs,$static -lxml2 -lmbedtls -lmbedx509 -lmbedcrypto -l:libstdc++.a -lm"
+# The static libraries above come in through link args, which ninja does not
+# track: drop the old libmpv so a rebuilt dependency is always linked in.
+rm -f "$work/mpv"/libmpv.so*
 meson compile -C "$work/mpv"
 
 out=$work/out

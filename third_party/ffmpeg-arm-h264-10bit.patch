@@ -1,25 +1,365 @@
 diff --git a/libavcodec/arm/Makefile b/libavcodec/arm/Makefile
-index 6136010..5d2a107 100644
+index 6136010..99054c8 100644
 --- a/libavcodec/arm/Makefile
 +++ b/libavcodec/arm/Makefile
-@@ -101,9 +101,11 @@ NEON-OBJS-$(CONFIG_BLOCKDSP)           += arm/blockdsp_init_neon.o      \
+@@ -99,11 +99,16 @@ NEON-OBJS-$(CONFIG_AUDIODSP)           += arm/audiodsp_init_neon.o      \
+ NEON-OBJS-$(CONFIG_BLOCKDSP)           += arm/blockdsp_init_neon.o      \
+                                           arm/blockdsp_neon.o
  NEON-OBJS-$(CONFIG_G722DSP)            += arm/g722dsp_neon.o
- NEON-OBJS-$(CONFIG_H264CHROMA)         += arm/h264cmc_neon.o
+-NEON-OBJS-$(CONFIG_H264CHROMA)         += arm/h264cmc_neon.o
++NEON-OBJS-$(CONFIG_H264CHROMA)         += arm/h264cmc_neon.o          \
++                                          arm/h264cmc10_neon.o
  NEON-OBJS-$(CONFIG_H264DSP)            += arm/h264dsp_neon.o            \
+-                                          arm/h264idct_neon.o
+-NEON-OBJS-$(CONFIG_H264PRED)           += arm/h264pred_neon.o
 +                                          arm/h264dsp10_neon.o          \
-                                           arm/h264idct_neon.o
- NEON-OBJS-$(CONFIG_H264PRED)           += arm/h264pred_neon.o
++                                          arm/h264idct_neon.o           \
++                                          arm/h264idct10_neon.o
++NEON-OBJS-$(CONFIG_H264PRED)           += arm/h264pred_neon.o           \
++                                          arm/h264pred10_neon.o
  NEON-OBJS-$(CONFIG_H264QPEL)           += arm/h264qpel_neon.o           \
 +                                          arm/h264qpel10_neon.o         \
                                            arm/hpeldsp_neon.o
  NEON-OBJS-$(CONFIG_HPELDSP)            += arm/hpeldsp_init_neon.o       \
                                            arm/hpeldsp_neon.o
+diff --git a/libavcodec/arm/h264chroma_init_arm.c b/libavcodec/arm/h264chroma_init_arm.c
+index 5c7d523..431f651 100644
+--- a/libavcodec/arm/h264chroma_init_arm.c
++++ b/libavcodec/arm/h264chroma_init_arm.c
+@@ -40,6 +40,15 @@ void ff_avg_h264_chroma_mc4_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t str
+ void ff_avg_h264_chroma_mc2_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
+                                  int h, int x, int y);
+ 
++#define CMC10(type, n) void ff_##type##_h264_chroma_mc##n##_neon_10(uint8_t *dst, const uint8_t *src, \
++                                         ptrdiff_t stride, int h, int x, int y);
++CMC10(put, 8)
++CMC10(put, 4)
++CMC10(put, 2)
++CMC10(avg, 8)
++CMC10(avg, 4)
++CMC10(avg, 2)
++
+ av_cold void ff_h264chroma_init_arm(H264ChromaContext *c, int bit_depth)
+ {
+     const int high_bit_depth = bit_depth > 8;
+@@ -53,5 +62,14 @@ av_cold void ff_h264chroma_init_arm(H264ChromaContext *c, int bit_depth)
+         c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_neon;
+         c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_neon;
+         c->avg_h264_chroma_pixels_tab[2] = ff_avg_h264_chroma_mc2_neon;
++    } else if (have_neon(cpu_flags) && bit_depth <= 10) {
++        /* 9 and 10 bits: the 16-bit sums cannot overflow (64 * 1023). */
++        c->put_h264_chroma_pixels_tab[0] = ff_put_h264_chroma_mc8_neon_10;
++        c->put_h264_chroma_pixels_tab[1] = ff_put_h264_chroma_mc4_neon_10;
++        c->put_h264_chroma_pixels_tab[2] = ff_put_h264_chroma_mc2_neon_10;
++
++        c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_neon_10;
++        c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_neon_10;
++        c->avg_h264_chroma_pixels_tab[2] = ff_avg_h264_chroma_mc2_neon_10;
+     }
+ }
+diff --git a/libavcodec/arm/h264cmc10_neon.S b/libavcodec/arm/h264cmc10_neon.S
+new file mode 100755
+index 0000000..b1b1847
+--- /dev/null
++++ b/libavcodec/arm/h264cmc10_neon.S
+@@ -0,0 +1,291 @@
++/*
++ * 9/10-bit H.264 chroma motion compensation, ARM NEON.
++ *
++ * Pixels are uint16. A + B + C + D = 64, so every weighted sum of 10-bit
++ * pixels fits in 16 bits (64 * 1023 = 65472): the filter runs in 16-bit
++ * lanes and is exact.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/arm/asm.S"
++
++@ (r0 dst, r1 src, r2 stride in bytes, r3 h, [sp] x, [sp+4] y)
++@ After the prologue: r4 = A, r12 = B, r6 = C, r7 = D, lr = dst for avg loads.
++.macro  cmc10_prologue
++        push            {r4-r7, lr}
++        ldrd            r4,  r5,  [sp, #20]
++        mov             lr,  r0
++        mul             r7,  r4,  r5            @ D = x*y
++        rsb             r6,  r7,  r5,  lsl #3   @ C = 8y - xy
++        rsb             r12, r7,  r4,  lsl #3   @ B = 8x - xy
++        sub             r4,  r7,  r4,  lsl #3
++        sub             r4,  r4,  r5,  lsl #3
++        add             r4,  r4,  #64           @ A = 64 - 8x - 8y + xy
++.endm
++
++.macro  h264_chroma_mc8_10 type
++function ff_\type\()_h264_chroma_mc8_neon_10, export=1
++        cmc10_prologue
++        cmp             r7,  #0
++        beq             2f
++
++        vdup.16         q12, r4
++        vdup.16         q13, r12
++        vdup.16         q14, r6
++        vdup.16         q15, r7
++        add             r5,  r1,  #2
++        vld1.16         {q0},     [r1], r2
++        vld1.16         {q1},     [r5], r2
++1:      vld1.16         {q2},     [r1], r2
++        vld1.16         {q3},     [r5], r2
++        vmul.i16        q8,  q0,  q12
++        vmla.i16        q8,  q1,  q13
++        vmla.i16        q8,  q2,  q14
++        vmla.i16        q8,  q3,  q15
++        vld1.16         {q0},     [r1], r2
++        vld1.16         {q1},     [r5], r2
++        vmul.i16        q9,  q2,  q12
++        vmla.i16        q9,  q3,  q13
++        vmla.i16        q9,  q0,  q14
++        vmla.i16        q9,  q1,  q15
++        vrshr.u16       q8,  q8,  #6
++        vrshr.u16       q9,  q9,  #6
++  .ifc \type,avg
++        vld1.16         {q10},    [lr], r2
++        vld1.16         {q11},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++        vrhadd.u16      q9,  q9,  q11
++  .endif
++        vst1.16         {q8},     [r0], r2
++        vst1.16         {q9},     [r0], r2
++        subs            r3,  r3,  #2
++        bgt             1b
++        pop             {r4-r7, pc}
++
++2:      adds            r12, r12, r6            @ E = B + C
++        beq             4f
++        cmp             r6,  #0
++        ite             ne
++        movne           r6,  r2
++        moveq           r6,  #2
++        vdup.16         q12, r4
++        vdup.16         q13, r12
++        add             r5,  r1,  r6
++3:      vld1.16         {q0},     [r1], r2
++        vld1.16         {q1},     [r5], r2
++        vld1.16         {q2},     [r1], r2
++        vld1.16         {q3},     [r5], r2
++        vmul.i16        q8,  q0,  q12
++        vmla.i16        q8,  q1,  q13
++        vmul.i16        q9,  q2,  q12
++        vmla.i16        q9,  q3,  q13
++        vrshr.u16       q8,  q8,  #6
++        vrshr.u16       q9,  q9,  #6
++  .ifc \type,avg
++        vld1.16         {q10},    [lr], r2
++        vld1.16         {q11},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++        vrhadd.u16      q9,  q9,  q11
++  .endif
++        vst1.16         {q8},     [r0], r2
++        vst1.16         {q9},     [r0], r2
++        subs            r3,  r3,  #2
++        bgt             3b
++        pop             {r4-r7, pc}
++
++4:      vld1.16         {q8},     [r1], r2      @ x = y = 0: the pixels
++        vld1.16         {q9},     [r1], r2
++  .ifc \type,avg
++        vld1.16         {q10},    [lr], r2
++        vld1.16         {q11},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++        vrhadd.u16      q9,  q9,  q11
++  .endif
++        vst1.16         {q8},     [r0], r2
++        vst1.16         {q9},     [r0], r2
++        subs            r3,  r3,  #2
++        bgt             4b
++        pop             {r4-r7, pc}
++endfunc
++.endm
++
++.macro  h264_chroma_mc4_10 type
++function ff_\type\()_h264_chroma_mc4_neon_10, export=1
++        cmc10_prologue
++        cmp             r7,  #0
++        beq             2f
++
++        vdup.16         d24, r4
++        vdup.16         d25, r12
++        vdup.16         d26, r6
++        vdup.16         d27, r7
++        add             r5,  r1,  #2
++        vld1.16         {d0},     [r1], r2
++        vld1.16         {d1},     [r5], r2
++1:      vld1.16         {d2},     [r1], r2
++        vld1.16         {d3},     [r5], r2
++        vmul.i16        d16, d0,  d24
++        vmla.i16        d16, d1,  d25
++        vmla.i16        d16, d2,  d26
++        vmla.i16        d16, d3,  d27
++        vld1.16         {d0},     [r1], r2
++        vld1.16         {d1},     [r5], r2
++        vmul.i16        d17, d2,  d24
++        vmla.i16        d17, d3,  d25
++        vmla.i16        d17, d0,  d26
++        vmla.i16        d17, d1,  d27
++        vrshr.u16       q8,  q8,  #6
++  .ifc \type,avg
++        vld1.16         {d20},    [lr], r2
++        vld1.16         {d21},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++  .endif
++        vst1.16         {d16},    [r0], r2
++        vst1.16         {d17},    [r0], r2
++        subs            r3,  r3,  #2
++        bgt             1b
++        pop             {r4-r7, pc}
++
++2:      adds            r12, r12, r6            @ E = B + C
++        beq             4f
++        cmp             r6,  #0
++        ite             ne
++        movne           r6,  r2
++        moveq           r6,  #2
++        vdup.16         d24, r4
++        vdup.16         d25, r12
++        add             r5,  r1,  r6
++3:      vld1.16         {d0},     [r1], r2
++        vld1.16         {d1},     [r5], r2
++        vld1.16         {d2},     [r1], r2
++        vld1.16         {d3},     [r5], r2
++        vmul.i16        d16, d0,  d24
++        vmla.i16        d16, d1,  d25
++        vmul.i16        d17, d2,  d24
++        vmla.i16        d17, d3,  d25
++        vrshr.u16       q8,  q8,  #6
++  .ifc \type,avg
++        vld1.16         {d20},    [lr], r2
++        vld1.16         {d21},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++  .endif
++        vst1.16         {d16},    [r0], r2
++        vst1.16         {d17},    [r0], r2
++        subs            r3,  r3,  #2
++        bgt             3b
++        pop             {r4-r7, pc}
++
++4:      vld1.16         {d16},    [r1], r2
++        vld1.16         {d17},    [r1], r2
++  .ifc \type,avg
++        vld1.16         {d20},    [lr], r2
++        vld1.16         {d21},    [lr], r2
++        vrhadd.u16      q8,  q8,  q10
++  .endif
++        vst1.16         {d16},    [r0], r2
++        vst1.16         {d17},    [r0], r2
++        subs            r3,  r3,  #2
++        bgt             4b
++        pop             {r4-r7, pc}
++endfunc
++.endm
++
++@ 2 pixels wide: two rows share one d register (lanes 0-1 row n, 2-3 row n+1).
++.macro  h264_chroma_mc2_10 type
++function ff_\type\()_h264_chroma_mc2_neon_10, export=1
++        cmc10_prologue
++        cmp             r7,  #0
++        beq             2f
++
++        vdup.16         d24, r4
++        vdup.16         d25, r12
++        vdup.16         d26, r6
++        vdup.16         d27, r7
++        add             r5,  r1,  #2
++1:      vld1.32         {d4[0]},  [r1], r2      @ rows n, n+1 at x
++        vld1.32         {d4[1]},  [r1], r2
++        vld1.32         {d5[0]},  [r1]          @ row n+2 at x
++        vld1.32         {d6[0]},  [r5], r2      @ rows n, n+1 at x+1
++        vld1.32         {d6[1]},  [r5], r2
++        vld1.32         {d7[0]},  [r5]          @ row n+2 at x+1
++        vext.32         d5,  d4,  d5,  #1       @ rows n+1, n+2 at x
++        vext.32         d7,  d6,  d7,  #1       @ rows n+1, n+2 at x+1
++        vmul.i16        d16, d4,  d24
++        vmla.i16        d16, d6,  d25
++        vmla.i16        d16, d5,  d26
++        vmla.i16        d16, d7,  d27
++        vrshr.u16       d16, d16, #6
++  .ifc \type,avg
++        vld1.32         {d20[0]}, [lr], r2
++        vld1.32         {d20[1]}, [lr], r2
++        vrhadd.u16      d16, d16, d20
++  .endif
++        vst1.32         {d16[0]}, [r0], r2
++        vst1.32         {d16[1]}, [r0], r2
++        subs            r3,  r3,  #2
++        bgt             1b
++        pop             {r4-r7, pc}
++
++2:      adds            r12, r12, r6            @ E = B + C
++        beq             4f
++        cmp             r6,  #0
++        ite             ne
++        movne           r6,  r2
++        moveq           r6,  #2
++        vdup.16         d24, r4
++        vdup.16         d25, r12
++        add             r5,  r1,  r6
++3:      vld1.32         {d4[0]},  [r1], r2
++        vld1.32         {d4[1]},  [r1], r2
++        vld1.32         {d6[0]},  [r5], r2
++        vld1.32         {d6[1]},  [r5], r2
++        vmul.i16        d16, d4,  d24
++        vmla.i16        d16, d6,  d25
++        vrshr.u16       d16, d16, #6
++  .ifc \type,avg
++        vld1.32         {d20[0]}, [lr], r2
++        vld1.32         {d20[1]}, [lr], r2
++        vrhadd.u16      d16, d16, d20
++  .endif
++        vst1.32         {d16[0]}, [r0], r2
++        vst1.32         {d16[1]}, [r0], r2
++        subs            r3,  r3,  #2
++        bgt             3b
++        pop             {r4-r7, pc}
++
++4:      vld1.32         {d16[0]}, [r1], r2
++        vld1.32         {d16[1]}, [r1], r2
++  .ifc \type,avg
++        vld1.32         {d20[0]}, [lr], r2
++        vld1.32         {d20[1]}, [lr], r2
++        vrhadd.u16      d16, d16, d20
++  .endif
++        vst1.32         {d16[0]}, [r0], r2
++        vst1.32         {d16[1]}, [r0], r2
++        subs            r3,  r3,  #2
++        bgt             4b
++        pop             {r4-r7, pc}
++endfunc
++.endm
++
++h264_chroma_mc8_10 put
++h264_chroma_mc8_10 avg
++h264_chroma_mc4_10 put
++h264_chroma_mc4_10 avg
++h264_chroma_mc2_10 put
++h264_chroma_mc2_10 avg
 diff --git a/libavcodec/arm/h264dsp10_neon.S b/libavcodec/arm/h264dsp10_neon.S
 new file mode 100755
-index 0000000..ac845b4
+index 0000000..461d3a1
 --- /dev/null
 +++ b/libavcodec/arm/h264dsp10_neon.S
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,746 @@
 +/*
 + * H.264 10-bit loop filter, 32-bit Arm NEON
 + *
@@ -601,14 +941,205 @@ index 0000000..ac845b4
 +        chroma_h_8rows_10 chroma_intra_filter_10
 +        bx              lr
 +endfunc
++
++@ ---------------------------------------------------------------------------
++@ Weighted prediction, 10-bit. Products in 32-bit lanes:
++@   weight:   clip((p * w + (o << (d + 2)) + round) >> d)      (vrshl by -d)
++@   biweight: clip((s * ws + p * wd + ((((o << 2) + 1) | 1) << d)) >> (d + 1))
++
++@ acc (q8-q11 as needed) = q14, then += pixels * d30, shift by q13 (\rnd:
++@ vrshl or vshl), saturate to 16 bits, min 1023 (q12).
++.macro  w10_row4 rnd, a0, a1, a2, a3, p0, p1, p2, p3
++        vmov            \a0, q14
++        vmov            \a1, q14
++        vmov            \a2, q14
++        vmov            \a3, q14
++        vmlal.s16       \a0, \p0, d30
++        vmlal.s16       \a1, \p1, d30
++        vmlal.s16       \a2, \p2, d30
++        vmlal.s16       \a3, \p3, d30
++.endm
++
++.macro  weight10 w
++function ff_weight_h264_pixels_\w\()_neon_10, export=1
++        push            {r4-r5, lr}
++        ldrd            r4,  r5,  [sp, #12]     @ weight, offset
++        add             lr,  r3,  #2
++        lsl             r5,  r5,  lr            @ offset << (log2_den + 2)
++        vdup.32         q14, r5
++        vdup.16         d30, r4
++        rsb             lr,  r3,  #0
++        vdup.32         q13, lr                 @ -log2_den
++        vmvn.i16        q12, #0xfc00            @ 1023
++        mov             r12, r0
++1:
++  .if \w == 16
++        vld1.16         {q0, q1}, [r0], r1
++  .elseif \w == 8
++        vld1.16         {q0},     [r0], r1
++        vld1.16         {q1},     [r0], r1
++  .else
++        vld1.16         {d0},     [r0], r1
++        vld1.16         {d1},     [r0], r1
++  .endif
++  .if \w == 4
++        vmov            q8,  q14
++        vmov            q9,  q14
++        vmlal.s16       q8,  d0,  d30
++        vmlal.s16       q9,  d1,  d30
++        vrshl.s32       q8,  q8,  q13
++        vrshl.s32       q9,  q9,  q13
++        vqmovun.s32     d0,  q8
++        vqmovun.s32     d1,  q9
++        vmin.u16        q0,  q0,  q12
++        vst1.16         {d0},     [r12], r1
++        vst1.16         {d1},     [r12], r1
++        subs            r2,  r2,  #2
++  .else
++        w10_row4        vrshl, q8, q9, q10, q11, d0, d1, d2, d3
++        vrshl.s32       q8,  q8,  q13
++        vrshl.s32       q9,  q9,  q13
++        vrshl.s32       q10, q10, q13
++        vrshl.s32       q11, q11, q13
++        vqmovun.s32     d0,  q8
++        vqmovun.s32     d1,  q9
++        vqmovun.s32     d2,  q10
++        vqmovun.s32     d3,  q11
++        vmin.u16        q0,  q0,  q12
++        vmin.u16        q1,  q1,  q12
++    .if \w == 16
++        vst1.16         {q0, q1}, [r12], r1
++        subs            r2,  r2,  #1
++    .else
++        vst1.16         {q0},     [r12], r1
++        vst1.16         {q1},     [r12], r1
++        subs            r2,  r2,  #2
++    .endif
++  .endif
++        bgt             1b
++        pop             {r4-r5, pc}
++endfunc
++.endm
++
++weight10 16
++weight10 8
++weight10 4
++
++.macro  biweight10 w
++function ff_biweight_h264_pixels_\w\()_neon_10, export=1
++        push            {r4-r7, lr}
++        ldr             r4,  [sp, #20]          @ log2_den
++        ldrd            r6,  r7,  [sp, #24]     @ weightd, weights
++        ldr             r5,  [sp, #32]          @ offset
++        lsl             r5,  r5,  #2
++        add             r5,  r5,  #1
++        orr             r5,  r5,  #1
++        lsl             r5,  r5,  r4
++        vdup.32         q14, r5
++        vdup.16         d30, r7                 @ weights (src)
++        vdup.16         d31, r6                 @ weightd (dst)
++        add             r4,  r4,  #1
++        rsb             r4,  r4,  #0
++        vdup.32         q13, r4                 @ -(log2_den + 1)
++        vmvn.i16        q12, #0xfc00            @ 1023
++        mov             r12, r0
++1:
++  .if \w == 16
++        vld1.16         {q0, q1}, [r1], r2
++        vld1.16         {q2, q3}, [r0], r2
++  .elseif \w == 8
++        vld1.16         {q0},     [r1], r2
++        vld1.16         {q1},     [r1], r2
++        vld1.16         {q2},     [r0], r2
++        vld1.16         {q3},     [r0], r2
++  .else
++        vld1.16         {d0},     [r1], r2
++        vld1.16         {d1},     [r1], r2
++        vld1.16         {d4},     [r0], r2
++        vld1.16         {d5},     [r0], r2
++  .endif
++  .if \w == 4
++        vmov            q8,  q14
++        vmov            q9,  q14
++        vmlal.s16       q8,  d0,  d30
++        vmlal.s16       q9,  d1,  d30
++        vmlal.s16       q8,  d4,  d31
++        vmlal.s16       q9,  d5,  d31
++        vshl.s32        q8,  q8,  q13
++        vshl.s32        q9,  q9,  q13
++        vqmovun.s32     d0,  q8
++        vqmovun.s32     d1,  q9
++        vmin.u16        q0,  q0,  q12
++        vst1.16         {d0},     [r12], r2
++        vst1.16         {d1},     [r12], r2
++        subs            r3,  r3,  #2
++  .else
++        w10_row4        vshl, q8, q9, q10, q11, d0, d1, d2, d3
++        vmlal.s16       q8,  d4,  d31
++        vmlal.s16       q9,  d5,  d31
++        vmlal.s16       q10, d6,  d31
++        vmlal.s16       q11, d7,  d31
++        vshl.s32        q8,  q8,  q13
++        vshl.s32        q9,  q9,  q13
++        vshl.s32        q10, q10, q13
++        vshl.s32        q11, q11, q13
++        vqmovun.s32     d0,  q8
++        vqmovun.s32     d1,  q9
++        vqmovun.s32     d2,  q10
++        vqmovun.s32     d3,  q11
++        vmin.u16        q0,  q0,  q12
++        vmin.u16        q1,  q1,  q12
++    .if \w == 16
++        vst1.16         {q0, q1}, [r12], r2
++        subs            r3,  r3,  #1
++    .else
++        vst1.16         {q0},     [r12], r2
++        vst1.16         {q1},     [r12], r2
++        subs            r3,  r3,  #2
++    .endif
++  .endif
++        bgt             1b
++        pop             {r4-r7, pc}
++endfunc
++.endm
++
++biweight10 16
++biweight10 8
++biweight10 4
 diff --git a/libavcodec/arm/h264dsp_init_arm.c b/libavcodec/arm/h264dsp_init_arm.c
-index 80c2620..27ac38f 100644
+index 80c2620..b6c4a10 100644
 --- a/libavcodec/arm/h264dsp_init_arm.c
 +++ b/libavcodec/arm/h264dsp_init_arm.c
-@@ -36,6 +36,21 @@ void ff_h264_h_loop_filter_chroma_neon(uint8_t *pix, ptrdiff_t stride, int alpha
+@@ -36,6 +36,47 @@ void ff_h264_h_loop_filter_chroma_neon(uint8_t *pix, ptrdiff_t stride, int alpha
  void ff_h264_h_loop_filter_chroma422_neon(uint8_t *pix, ptrdiff_t stride, int alpha,
                                            int beta, int8_t *tc0);
  
++void ff_h264_idct_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
++void ff_h264_idct_dc_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
++void ff_h264_idct_add16_neon_10(uint8_t *dst, const int *block_offset,
++                                int16_t *block, ptrdiff_t stride,
++                                const uint8_t nnzc[5 * 8]);
++void ff_h264_idct_add16intra_neon_10(uint8_t *dst, const int *block_offset,
++                                     int16_t *block, ptrdiff_t stride,
++                                     const uint8_t nnzc[5 * 8]);
++void ff_h264_idct_add8_neon_10(uint8_t **dest, const int *block_offset,
++                               int16_t *block, ptrdiff_t stride,
++                               const uint8_t nnzc[15 * 8]);
++void ff_h264_idct8_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
++void ff_h264_idct8_dc_add_neon_10(uint8_t *dst, int16_t *block, ptrdiff_t stride);
++void ff_h264_idct8_add4_neon_10(uint8_t *dst, const int *block_offset,
++                                int16_t *block, ptrdiff_t stride,
++                                const uint8_t nnzc[5 * 8]);
++
++#define W10(n) void ff_weight_h264_pixels_##n##_neon_10(uint8_t *dst, ptrdiff_t stride, int height, \
++                                                  int log2_den, int weight, int offset); \
++              void ff_biweight_h264_pixels_##n##_neon_10(uint8_t *dst, uint8_t *src, ptrdiff_t stride, \
++                                                    int height, int log2_den, int weightd, \
++                                                    int weights, int offset);
++W10(16)
++W10(8)
++W10(4)
++
 +#define LF10(name) void ff_h264_##name##_neon_10(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0);
 +#define LF10_INTRA(name) void ff_h264_##name##_neon_10(uint8_t *pix, ptrdiff_t stride, int alpha, int beta);
 +LF10(v_loop_filter_luma)
@@ -627,7 +1158,7 @@ index 80c2620..27ac38f 100644
  void ff_weight_h264_pixels_16_neon(uint8_t *dst, ptrdiff_t stride, int height,
                                     int log2_den, int weight, int offset);
  void ff_weight_h264_pixels_8_neon(uint8_t *dst, ptrdiff_t stride, int height,
-@@ -102,6 +117,24 @@ static av_cold void h264dsp_init_neon(H264DSPContext *c, const int bit_depth,
+@@ -102,6 +143,42 @@ static av_cold void h264dsp_init_neon(H264DSPContext *c, const int bit_depth,
          c->idct8_add       = ff_h264_idct8_add_neon;
          c->idct8_dc_add    = ff_h264_idct8_dc_add_neon;
          c->idct8_add4      = ff_h264_idct8_add4_neon;
@@ -640,6 +1171,24 @@ index 80c2620..27ac38f 100644
 +        c->h_loop_filter_luma_mbaff_intra = ff_h264_h_loop_filter_luma_mbaff_intra_neon_10;
 +        c->v_loop_filter_chroma           = ff_h264_v_loop_filter_chroma_neon_10;
 +        c->v_loop_filter_chroma_intra     = ff_h264_v_loop_filter_chroma_intra_neon_10;
++
++        c->idct_add        = ff_h264_idct_add_neon_10;
++        c->idct_dc_add     = ff_h264_idct_dc_add_neon_10;
++        c->idct_add16      = ff_h264_idct_add16_neon_10;
++        c->idct_add16intra = ff_h264_idct_add16intra_neon_10;
++        if (chroma_format_idc <= 1)
++            c->idct_add8   = ff_h264_idct_add8_neon_10;
++        c->idct8_add       = ff_h264_idct8_add_neon_10;
++        c->idct8_dc_add    = ff_h264_idct8_dc_add_neon_10;
++        c->idct8_add4      = ff_h264_idct8_add4_neon_10;
++
++        c->weight_pixels_tab[0]   = ff_weight_h264_pixels_16_neon_10;
++        c->weight_pixels_tab[1]   = ff_weight_h264_pixels_8_neon_10;
++        c->weight_pixels_tab[2]   = ff_weight_h264_pixels_4_neon_10;
++        c->biweight_pixels_tab[0] = ff_biweight_h264_pixels_16_neon_10;
++        c->biweight_pixels_tab[1] = ff_biweight_h264_pixels_8_neon_10;
++        c->biweight_pixels_tab[2] = ff_biweight_h264_pixels_4_neon_10;
++
 +        if (chroma_format_idc <= 1) {
 +            c->h_loop_filter_chroma       = ff_h264_h_loop_filter_chroma_neon_10;
 +            c->h_loop_filter_chroma_intra = ff_h264_h_loop_filter_chroma_intra_neon_10;
@@ -652,6 +1201,953 @@ index 80c2620..27ac38f 100644
      }
  #endif // HAVE_NEON
  }
+diff --git a/libavcodec/arm/h264idct10_neon.S b/libavcodec/arm/h264idct10_neon.S
+new file mode 100755
+index 0000000..0403464
+--- /dev/null
++++ b/libavcodec/arm/h264idct10_neon.S
+@@ -0,0 +1,490 @@
++/*
++ * 10-bit H.264 IDCT, ARM NEON.
++ *
++ * Coefficients are int32 (dctcoef at high bit depth), pixels uint16.
++ * The transform runs in 32-bit lanes with the C code's wrapping arithmetic;
++ * the result is added to the pixels and clipped to [0, 1023].
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/arm/asm.S"
++
++@ One 4-point pass over rows q0-q3 (each row a vector), result in q0-q3.
++.macro  idct4_1d
++        vadd.i32        q8,  q0,  q2            @ z0
++        vsub.i32        q9,  q0,  q2            @ z1
++        vshr.s32        q10, q1,  #1
++        vsub.i32        q10, q10, q3            @ z2
++        vshr.s32        q11, q3,  #1
++        vadd.i32        q11, q11, q1            @ z3
++        vadd.i32        q0,  q8,  q11
++        vadd.i32        q1,  q9,  q10
++        vsub.i32        q2,  q9,  q10
++        vsub.i32        q3,  q8,  q11
++.endm
++
++.macro  transpose4x4_32 r0, r1, r2, r3, d0h, d1h, d2l, d3l
++        vtrn.32         \r0, \r1
++        vtrn.32         \r2, \r3
++        vswp            \d0h, \d2l
++        vswp            \d1h, \d3l
++.endm
++
++@ r0 = dst, r1 = block (int32[16]), r2 = stride in bytes. r1 is kept.
++function ff_h264_idct_add_neon_10, export=1
++h264_idct_add_neon_10_nothumb:
++        vld1.32         {q0-q1},  [r1,:128]!
++        vld1.32         {q2-q3},  [r1,:128]
++        sub             r1,  r1,  #32
++        mov             r3,  #32
++        vmov.i32        q15, #0
++        vmov.32         d30[0], r3
++        vadd.i32        q0,  q0,  q15           @ block[0] += 32
++        vmov.i32        q15, #0
++
++        idct4_1d
++        transpose4x4_32 q0,  q1,  q2,  q3,  d1,  d3,  d4,  d6
++        vst1.32         {q15},    [r1,:128]!
++        vst1.32         {q15},    [r1,:128]!
++        vst1.32         {q15},    [r1,:128]!
++        vst1.32         {q15},    [r1,:128]!
++        idct4_1d
++
++        mov             r3,  r0
++        vld1.16         {d24},    [r0], r2
++        vld1.16         {d25},    [r0], r2
++        vld1.16         {d26},    [r0], r2
++        vld1.16         {d27},    [r0], r2
++        vshr.s32        q0,  q0,  #6
++        vshr.s32        q1,  q1,  #6
++        vshr.s32        q2,  q2,  #6
++        vshr.s32        q3,  q3,  #6
++        vaddw.u16       q0,  q0,  d24
++        vaddw.u16       q1,  q1,  d25
++        vaddw.u16       q2,  q2,  d26
++        vaddw.u16       q3,  q3,  d27
++        vmvn.i16        q14, #0xfc00            @ 1023
++        vqmovun.s32     d0,  q0
++        vqmovun.s32     d1,  q1
++        vqmovun.s32     d2,  q2
++        vqmovun.s32     d3,  q3
++        vmin.u16        q0,  q0,  q14
++        vmin.u16        q1,  q1,  q14
++        vst1.16         {d0},     [r3], r2
++        vst1.16         {d1},     [r3], r2
++        vst1.16         {d2},     [r3], r2
++        vst1.16         {d3},     [r3], r2
++
++        sub             r1,  r1,  #64
++        bx              lr
++endfunc
++
++@ dc = (block[0] + 32) >> 6, saturated to 12 bits (the same clip result
++@ for 10-bit pixels), added to the 4x4 pixels.
++function ff_h264_idct_dc_add_neon_10, export=1
++h264_idct_dc_add_neon_10_nothumb:
++        ldr             r3,  [r1]
++        add             r3,  r3,  #32
++        asr             r3,  r3,  #6
++        ssat            r3,  #12, r3
++        vdup.16         q2,  r3
++        mov             r3,  #0
++        str             r3,  [r1]
++        mov             r3,  r0
++        vld1.16         {d0},     [r0], r2
++        vld1.16         {d1},     [r0], r2
++        vld1.16         {d2},     [r0], r2
++        vld1.16         {d3},     [r0], r2
++        vmov.i16        q8,  #0
++        vmvn.i16        q9,  #0xfc00
++        vadd.i16        q0,  q0,  q2
++        vadd.i16        q1,  q1,  q2
++        vmax.s16        q0,  q0,  q8
++        vmax.s16        q1,  q1,  q8
++        vmin.s16        q0,  q0,  q9
++        vmin.s16        q1,  q1,  q9
++        vst1.16         {d0},     [r3], r2
++        vst1.16         {d1},     [r3], r2
++        vst1.16         {d2},     [r3], r2
++        vst1.16         {d3},     [r3], r2
++        bx              lr
++endfunc
++
++function ff_h264_idct_add16_neon_10, export=1
++        push            {r4-r8,lr}
++        mov             r4,  r0
++        mov             r5,  r1
++        mov             r1,  r2
++        mov             r2,  r3
++        ldr             r6,  [sp, #24]
++        movrel          r7,  scan8_10
++        mov             ip,  #16
++1:      ldrb            r8,  [r7], #1
++        ldr             r0,  [r5], #4
++        ldrb            r8,  [r6, r8]
++        subs            r8,  r8,  #1
++        blt             2f
++        ldr             lr,  [r1]
++        add             r0,  r0,  r4
++        it              ne
++        movne           lr,  #0
++        cmp             lr,  #0
++        ite             ne
++        adrne           lr,  h264_idct_dc_add_neon_10_nothumb + CONFIG_THUMB
++        adreq           lr,  h264_idct_add_neon_10_nothumb    + CONFIG_THUMB
++        blx             lr
++2:      subs            ip,  ip,  #1
++        add             r1,  r1,  #64
++        bne             1b
++        pop             {r4-r8,pc}
++endfunc
++
++function ff_h264_idct_add16intra_neon_10, export=1
++        push            {r4-r8,lr}
++        mov             r4,  r0
++        mov             r5,  r1
++        mov             r1,  r2
++        mov             r2,  r3
++        ldr             r6,  [sp, #24]
++        movrel          r7,  scan8_10
++        mov             ip,  #16
++1:      ldrb            r8,  [r7], #1
++        ldr             r0,  [r5], #4
++        ldrb            r8,  [r6, r8]
++        add             r0,  r0,  r4
++        cmp             r8,  #0
++        ldr             r8,  [r1]
++        iteet           ne
++        adrne           lr,  h264_idct_add_neon_10_nothumb    + CONFIG_THUMB
++        adreq           lr,  h264_idct_dc_add_neon_10_nothumb + CONFIG_THUMB
++        cmpeq           r8,  #0
++        blxne           lr
++        subs            ip,  ip,  #1
++        add             r1,  r1,  #64
++        bne             1b
++        pop             {r4-r8,pc}
++endfunc
++
++function ff_h264_idct_add8_neon_10, export=1
++        push            {r4-r10,lr}
++        ldm             r0,  {r4,r9}
++        add             r5,  r1,  #16*4
++        add             r1,  r2,  #16*64
++        mov             r2,  r3
++        mov             r10, r1
++        ldr             r6,  [sp, #32]
++        movrel          r7,  scan8_10+16
++        mov             r12, #0
++1:      ldrb            r8,  [r7, r12]
++        ldr             r0,  [r5, r12, lsl #2]
++        ldrb            r8,  [r6, r8]
++        add             r0,  r0,  r4
++        add             r1,  r10, r12, lsl #6
++        cmp             r8,  #0
++        ldr             r8,  [r1]
++        iteet           ne
++        adrne           lr,  h264_idct_add_neon_10_nothumb    + CONFIG_THUMB
++        adreq           lr,  h264_idct_dc_add_neon_10_nothumb + CONFIG_THUMB
++        cmpeq           r8,  #0
++        blxne           lr
++        add             r12, r12, #1
++        cmp             r12, #4
++        itt             eq
++        moveq           r12, #16
++        moveq           r4,  r9
++        cmp             r12, #20
++        blt             1b
++        pop             {r4-r10,pc}
++endfunc
++
++@ One 8-point pass. In: s0-s7 in q8-q15 (one vector per input index),
++@ out: q8-q15. q0-q7 are scratch.
++.macro  idct8_1d
++        vadd.i32        q0,  q8,  q12           @ a0 = s0 + s4
++        vsub.i32        q1,  q8,  q12           @ a2 = s0 - s4
++        vshr.s32        q2,  q10, #1
++        vsub.i32        q2,  q2,  q14           @ a4 = (s2>>1) - s6
++        vshr.s32        q3,  q14, #1
++        vadd.i32        q3,  q3,  q10           @ a6 = (s6>>1) + s2
++        vadd.i32        q8,  q0,  q3            @ b0
++        vsub.i32        q14, q0,  q3            @ b6
++        vadd.i32        q10, q1,  q2            @ b2
++        vsub.i32        q12, q1,  q2            @ b4
++
++        vsub.i32        q0,  q13, q11           @ a1 = s5 - s3 - s7 - (s7>>1)
++        vsub.i32        q0,  q0,  q15
++        vshr.s32        q4,  q15, #1
++        vsub.i32        q0,  q0,  q4
++        vadd.i32        q1,  q9,  q15           @ a3 = s1 + s7 - s3 - (s3>>1)
++        vsub.i32        q1,  q1,  q11
++        vshr.s32        q4,  q11, #1
++        vsub.i32        q1,  q1,  q4
++        vsub.i32        q2,  q15, q9            @ a5 = s7 - s1 + s5 + (s5>>1)
++        vadd.i32        q2,  q2,  q13
++        vshr.s32        q4,  q13, #1
++        vadd.i32        q2,  q2,  q4
++        vadd.i32        q3,  q11, q13           @ a7 = s3 + s5 + s1 + (s1>>1)
++        vadd.i32        q3,  q3,  q9
++        vshr.s32        q4,  q9,  #1
++        vadd.i32        q3,  q3,  q4
++
++        vshr.s32        q4,  q3,  #2
++        vadd.i32        q4,  q4,  q0            @ b1 = (a7>>2) + a1
++        vshr.s32        q5,  q0,  #2
++        vsub.i32        q5,  q3,  q5            @ b7 = a7 - (a1>>2)
++        vshr.s32        q6,  q2,  #2
++        vadd.i32        q6,  q1,  q6            @ b3 = a3 + (a5>>2)
++        vshr.s32        q7,  q1,  #2
++        vsub.i32        q7,  q7,  q2            @ b5 = (a3>>2) - a5
++
++        vsub.i32        q15, q8,  q5            @ out7 = b0 - b7
++        vadd.i32        q8,  q8,  q5            @ out0 = b0 + b7
++        vadd.i32        q9,  q10, q7            @ out1 = b2 + b5
++        vsub.i32        q0,  q10, q7            @ out6 = b2 - b5
++        vadd.i32        q11, q14, q4            @ out3 = b6 + b1
++        vsub.i32        q1,  q14, q4            @ out4 = b6 - b1
++        vadd.i32        q10, q12, q6            @ out2 = b4 + b3
++        vsub.i32        q13, q12, q6            @ out5 = b4 - b3
++        vmov            q12, q1
++        vmov            q14, q0
++.endm
++
++@ 8 rows of 4 coefficients, row stride 32 bytes, from/to \ptr.
++.macro  ld8rows ptr
++        vld1.32         {q8},     [\ptr,:128], r3
++        vld1.32         {q9},     [\ptr,:128], r3
++        vld1.32         {q10},    [\ptr,:128], r3
++        vld1.32         {q11},    [\ptr,:128], r3
++        vld1.32         {q12},    [\ptr,:128], r3
++        vld1.32         {q13},    [\ptr,:128], r3
++        vld1.32         {q14},    [\ptr,:128], r3
++        vld1.32         {q15},    [\ptr,:128], r3
++.endm
++.macro  st8rows ptr
++        vst1.32         {q8},     [\ptr,:128], r3
++        vst1.32         {q9},     [\ptr,:128], r3
++        vst1.32         {q10},    [\ptr,:128], r3
++        vst1.32         {q11},    [\ptr,:128], r3
++        vst1.32         {q12},    [\ptr,:128], r3
++        vst1.32         {q13},    [\ptr,:128], r3
++        vst1.32         {q14},    [\ptr,:128], r3
++        vst1.32         {q15},    [\ptr,:128], r3
++.endm
++
++@ Second pass for block rows \row..\row+3: out_k (lanes = those rows) is
++@ output row k, pixel columns \row..\row+3, at r0 + \row*2 bytes.
++.macro  idct8_pass2 row
++        add             r12, r1,  #\row*32
++        vld1.32         {q8},     [r12,:128]!
++        vld1.32         {q12},    [r12,:128]!
++        vld1.32         {q9},     [r12,:128]!
++        vld1.32         {q13},    [r12,:128]!
++        vld1.32         {q10},    [r12,:128]!
++        vld1.32         {q14},    [r12,:128]!
++        vld1.32         {q11},    [r12,:128]!
++        vld1.32         {q15},    [r12,:128]!
++        @ left halves (columns 0-3) of rows 0-3 in q8-q11, right halves in q12-q15
++        transpose4x4_32 q8,  q9,  q10, q11, d17, d19, d20, d22
++        transpose4x4_32 q12, q13, q14, q15, d25, d27, d28, d30
++        idct8_1d
++        vshr.s32        q8,  q8,  #6
++        vshr.s32        q9,  q9,  #6
++        vshr.s32        q10, q10, #6
++        vshr.s32        q11, q11, #6
++        vshr.s32        q12, q12, #6
++        vshr.s32        q13, q13, #6
++        vshr.s32        q14, q14, #6
++        vshr.s32        q15, q15, #6
++        add             r12, r0,  #\row*2
++        mov             r3,  r12
++        vld1.16         {d0},     [r12], r2
++        vld1.16         {d1},     [r12], r2
++        vld1.16         {d2},     [r12], r2
++        vld1.16         {d3},     [r12], r2
++        vld1.16         {d4},     [r12], r2
++        vld1.16         {d5},     [r12], r2
++        vld1.16         {d6},     [r12], r2
++        vld1.16         {d7},     [r12], r2
++        vaddw.u16       q8,  q8,  d0
++        vaddw.u16       q9,  q9,  d1
++        vaddw.u16       q10, q10, d2
++        vaddw.u16       q11, q11, d3
++        vaddw.u16       q12, q12, d4
++        vaddw.u16       q13, q13, d5
++        vaddw.u16       q14, q14, d6
++        vaddw.u16       q15, q15, d7
++        vmvn.i16        q4,  #0xfc00            @ 1023
++        vqmovun.s32     d0,  q8
++        vqmovun.s32     d1,  q9
++        vqmovun.s32     d2,  q10
++        vqmovun.s32     d3,  q11
++        vqmovun.s32     d4,  q12
++        vqmovun.s32     d5,  q13
++        vqmovun.s32     d6,  q14
++        vqmovun.s32     d7,  q15
++        vmin.u16        q0,  q0,  q4
++        vmin.u16        q1,  q1,  q4
++        vmin.u16        q2,  q2,  q4
++        vmin.u16        q3,  q3,  q4
++        vst1.16         {d0},     [r3], r2
++        vst1.16         {d1},     [r3], r2
++        vst1.16         {d2},     [r3], r2
++        vst1.16         {d3},     [r3], r2
++        vst1.16         {d4},     [r3], r2
++        vst1.16         {d5},     [r3], r2
++        vst1.16         {d6},     [r3], r2
++        vst1.16         {d7},     [r3], r2
++.endm
++
++@ r0 = dst, r1 = block (int32[64]), r2 = stride in bytes. r1 is kept.
++function ff_h264_idct8_add_neon_10, export=1
++h264_idct8_add_neon_10_nothumb:
++        vpush           {d8-d15}
++        ldr             r3,  [r1]
++        add             r3,  r3,  #32
++        str             r3,  [r1]
++        mov             r3,  #32
++        @ first pass, columns 0-3 then 4-7, back into the block
++        mov             r12, r1
++        ld8rows         r12
++        idct8_1d
++        mov             r12, r1
++        st8rows         r12
++        add             r12, r1,  #16
++        ld8rows         r12
++        idct8_1d
++        add             r12, r1,  #16
++        st8rows         r12
++        @ second pass, block rows 0-3 then 4-7
++        idct8_pass2     0
++        idct8_pass2     4
++        vmov.i32        q0,  #0
++        vmov.i32        q1,  #0
++        mov             r12, r1
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vst1.32         {q0-q1},  [r12,:128]!
++        vpop            {d8-d15}
++        bx              lr
++endfunc
++
++function ff_h264_idct8_dc_add_neon_10, export=1
++h264_idct8_dc_add_neon_10_nothumb:
++        ldr             r3,  [r1]
++        add             r3,  r3,  #32
++        asr             r3,  r3,  #6
++        ssat            r3,  #12, r3
++        vdup.16         q15, r3
++        mov             r3,  #0
++        str             r3,  [r1]
++        mov             r3,  r0
++        vld1.16         {q0},     [r0], r2
++        vld1.16         {q1},     [r0], r2
++        vld1.16         {q2},     [r0], r2
++        vld1.16         {q3},     [r0], r2
++        vld1.16         {q8},     [r0], r2
++        vld1.16         {q9},     [r0], r2
++        vld1.16         {q10},    [r0], r2
++        vld1.16         {q11},    [r0], r2
++        vmov.i16        q12, #0
++        vmvn.i16        q13, #0xfc00
++        vadd.i16        q0,  q0,  q15
++        vadd.i16        q1,  q1,  q15
++        vadd.i16        q2,  q2,  q15
++        vadd.i16        q3,  q3,  q15
++        vadd.i16        q8,  q8,  q15
++        vadd.i16        q9,  q9,  q15
++        vadd.i16        q10, q10, q15
++        vadd.i16        q11, q11, q15
++        vmax.s16        q0,  q0,  q12
++        vmax.s16        q1,  q1,  q12
++        vmax.s16        q2,  q2,  q12
++        vmax.s16        q3,  q3,  q12
++        vmax.s16        q8,  q8,  q12
++        vmax.s16        q9,  q9,  q12
++        vmax.s16        q10, q10, q12
++        vmax.s16        q11, q11, q12
++        vmin.s16        q0,  q0,  q13
++        vmin.s16        q1,  q1,  q13
++        vmin.s16        q2,  q2,  q13
++        vmin.s16        q3,  q3,  q13
++        vmin.s16        q8,  q8,  q13
++        vmin.s16        q9,  q9,  q13
++        vmin.s16        q10, q10, q13
++        vmin.s16        q11, q11, q13
++        vst1.16         {q0},     [r3], r2
++        vst1.16         {q1},     [r3], r2
++        vst1.16         {q2},     [r3], r2
++        vst1.16         {q3},     [r3], r2
++        vst1.16         {q8},     [r3], r2
++        vst1.16         {q9},     [r3], r2
++        vst1.16         {q10},    [r3], r2
++        vst1.16         {q11},    [r3], r2
++        bx              lr
++endfunc
++
++function ff_h264_idct8_add4_neon_10, export=1
++        push            {r4-r8,lr}
++        mov             r4,  r0
++        mov             r5,  r1
++        mov             r1,  r2
++        mov             r2,  r3
++        ldr             r6,  [sp, #24]
++        movrel          r7,  scan8_10
++        mov             r12, #16
++1:      ldrb            r8,  [r7], #4
++        ldr             r0,  [r5], #16
++        ldrb            r8,  [r6, r8]
++        subs            r8,  r8,  #1
++        blt             2f
++        ldr             lr,  [r1]
++        add             r0,  r0,  r4
++        push            {r12}
++        cmp             r8,  #0                 @ nnz == 1 and a DC: DC only
++        bne             3f
++        cmp             lr,  #0
++        beq             3f
++        bl              h264_idct8_dc_add_neon_10_nothumb
++        b               4f
++3:      bl              h264_idct8_add_neon_10_nothumb
++4:      pop             {r12}
++2:      subs            r12, r12, #4
++        add             r1,  r1,  #256
++        bne             1b
++        pop             {r4-r8,pc}
++endfunc
++
++const   scan8_10
++        .byte           4+ 1*8, 5+ 1*8, 4+ 2*8, 5+ 2*8
++        .byte           6+ 1*8, 7+ 1*8, 6+ 2*8, 7+ 2*8
++        .byte           4+ 3*8, 5+ 3*8, 4+ 4*8, 5+ 4*8
++        .byte           6+ 3*8, 7+ 3*8, 6+ 4*8, 7+ 4*8
++        .byte           4+ 6*8, 5+ 6*8, 4+ 7*8, 5+ 7*8
++        .byte           6+ 6*8, 7+ 6*8, 6+ 7*8, 7+ 7*8
++        .byte           4+ 8*8, 5+ 8*8, 4+ 9*8, 5+ 9*8
++        .byte           6+ 8*8, 7+ 8*8, 6+ 9*8, 7+ 9*8
++        .byte           4+11*8, 5+11*8, 4+12*8, 5+12*8
++        .byte           6+11*8, 7+11*8, 6+12*8, 7+12*8
++        .byte           4+13*8, 5+13*8, 4+14*8, 5+14*8
++        .byte           6+13*8, 7+13*8, 6+14*8, 7+14*8
++endconst
+diff --git a/libavcodec/arm/h264pred10_neon.S b/libavcodec/arm/h264pred10_neon.S
+new file mode 100755
+index 0000000..e115407
+--- /dev/null
++++ b/libavcodec/arm/h264pred10_neon.S
+@@ -0,0 +1,378 @@
++/*
++ * 10-bit H.264 intra prediction (16x16 luma, 8x8 chroma), ARM NEON.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "libavutil/arm/asm.S"
++
++@ Left column of n pixels (n = 8 or 16) into d4.. lanes, from r0 - 2.
++.macro  ldleft10 n
++        sub             r2,  r0,  #2
++        vld1.16         {d4[0]},  [r2], r1
++        vld1.16         {d4[1]},  [r2], r1
++        vld1.16         {d4[2]},  [r2], r1
++        vld1.16         {d4[3]},  [r2], r1
++        vld1.16         {d5[0]},  [r2], r1
++        vld1.16         {d5[1]},  [r2], r1
++        vld1.16         {d5[2]},  [r2], r1
++        vld1.16         {d5[3]},  [r2], r1
++  .if \n == 16
++        vld1.16         {d6[0]},  [r2], r1
++        vld1.16         {d6[1]},  [r2], r1
++        vld1.16         {d6[2]},  [r2], r1
++        vld1.16         {d6[3]},  [r2], r1
++        vld1.16         {d7[0]},  [r2], r1
++        vld1.16         {d7[1]},  [r2], r1
++        vld1.16         {d7[2]},  [r2], r1
++        vld1.16         {d7[3]},  [r2], r1
++  .endif
++.endm
++
++@ Store q0:q1 to 16 rows.
++.macro  st16rows10
++        mov             r3,  #16
++1:      vst1.16         {q0, q1}, [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        bx              lr
++.endm
++
++function ff_pred16x16_vert_neon_10, export=1
++        sub             r2,  r0,  r1
++        vld1.16         {q0, q1}, [r2]
++        st16rows10
++endfunc
++
++function ff_pred16x16_hor_neon_10, export=1
++        sub             r2,  r0,  #2
++        mov             r3,  #16
++1:      vld1.16         {d0[], d1[]}, [r2], r1
++        vmov            q1,  q0
++        vst1.16         {q0, q1}, [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        bx              lr
++endfunc
++
++@ 16 pixels in q0:q1 (top) and/or q2:q3 (left) -> 32-bit sum in d0[0]
++function ff_pred16x16_dc_neon_10, export=1
++        sub             r2,  r0,  r1
++        vld1.16         {q0, q1}, [r2]
++        ldleft10        16
++        vadd.u16        q0,  q0,  q1
++        vadd.u16        q2,  q2,  q3
++        vadd.u16        q0,  q0,  q2
++        vpaddl.u16      q0,  q0
++        vadd.u32        d0,  d0,  d1
++        vpadd.u32       d0,  d0,  d0
++        vrshr.u32       d0,  d0,  #5
++        vdup.16         q0,  d0[0]
++        vmov            q1,  q0
++        st16rows10
++endfunc
++
++function ff_pred16x16_top_dc_neon_10, export=1
++        sub             r2,  r0,  r1
++        vld1.16         {q0, q1}, [r2]
++        vadd.u16        q0,  q0,  q1
++        vpaddl.u16      q0,  q0
++        vadd.u32        d0,  d0,  d1
++        vpadd.u32       d0,  d0,  d0
++        vrshr.u32       d0,  d0,  #4
++        vdup.16         q0,  d0[0]
++        vmov            q1,  q0
++        st16rows10
++endfunc
++
++function ff_pred16x16_left_dc_neon_10, export=1
++        ldleft10        16
++        vadd.u16        q0,  q2,  q3
++        vpaddl.u16      q0,  q0
++        vadd.u32        d0,  d0,  d1
++        vpadd.u32       d0,  d0,  d0
++        vrshr.u32       d0,  d0,  #4
++        vdup.16         q0,  d0[0]
++        vmov            q1,  q0
++        st16rows10
++endfunc
++
++function ff_pred16x16_128_dc_neon_10, export=1
++        vmov.i16        q0,  #512
++        vmov            q1,  q0
++        st16rows10
++endfunc
++
++@ H = sum k*(top[c+k] - top[c-k]), V the same down the left column, k = 1..n,
++@ c = n - 1; top[-1] and left[-1] are the corner. In: r0, r1.
++@ Out: r6 = H, r7 = V, r8 = top[2n-1], r9 = left[2n-1]. Uses r2-r5, r12, lr.
++.macro  plane_hv10 n
++        sub             r2,  r0,  r1
++        add             r4,  r2,  #(\n - 1) * 2     @ &top[c]
++        mov             r5,  r4
++        sub             lr,  r0,  #2                @ &left[0]
++        @ r3 = &left[c + 1] = &left[n], lr = &left[c - 1] = &left[n - 2]
++  .if \n == 4
++        add             r3,  lr,  r1,  lsl #2
++        add             lr,  lr,  r1,  lsl #1
++  .else
++        add             r3,  lr,  r1,  lsl #3
++        add             lr,  lr,  r1,  lsl #1
++        add             lr,  lr,  r1,  lsl #2
++  .endif
++        mov             r6,  #0
++        mov             r7,  #0
++        mov             r12, #1
++1:      ldrh            r8,  [r4, #2]!
++        ldrh            r9,  [r5, #-2]!
++        sub             r8,  r8,  r9
++        mla             r6,  r8,  r12, r6
++        ldrh            r8,  [r3]
++        ldrh            r9,  [lr]
++        add             r3,  r3,  r1
++        sub             lr,  lr,  r1
++        sub             r8,  r8,  r9
++        mla             r7,  r8,  r12, r7
++        add             r12, r12, #1
++        cmp             r12, #\n
++        ble             1b
++        sub             r3,  r3,  r1
++        ldrh            r9,  [r3]                   @ left[2n-1]
++        ldrh            r8,  [r4]                   @ top[2n-1]
++.endm
++
++function ff_pred16x16_plane_neon_10, export=1
++        push            {r4-r9, lr}
++        plane_hv10      8
++        add             r6,  r6,  r6,  lsl #2       @ H = (5H + 32) >> 6
++        add             r6,  r6,  #32
++        asr             r6,  r6,  #6
++        add             r7,  r7,  r7,  lsl #2       @ V = (5V + 32) >> 6
++        add             r7,  r7,  #32
++        asr             r7,  r7,  #6
++        add             r8,  r8,  r9
++        add             r8,  r8,  #1
++        lsl             r8,  r8,  #4
++        add             r9,  r6,  r7
++        rsb             r9,  r9,  r9,  lsl #3       @ 7 * (H + V)
++        sub             r8,  r8,  r9                @ a
++        movrel          r2,  pred10_ramp
++        vld1.32         {q0, q1}, [r2,:128]!
++        vld1.32         {q2, q3}, [r2,:128]
++        vdup.32         q12, r6                     @ H
++        vdup.32         q13, r8                     @ a
++        vdup.32         q14, r7                     @ V
++        vmul.i32        q8,  q0,  q12
++        vmul.i32        q9,  q1,  q12
++        vmul.i32        q10, q2,  q12
++        vmul.i32        q11, q3,  q12
++        vadd.i32        q8,  q8,  q13
++        vadd.i32        q9,  q9,  q13
++        vadd.i32        q10, q10, q13
++        vadd.i32        q11, q11, q13
++        vmvn.i16        q15, #0xfc00                @ 1023
++        mov             r3,  #16
++1:      vqshrun.s32     d0,  q8,  #5
++        vqshrun.s32     d1,  q9,  #5
++        vqshrun.s32     d2,  q10, #5
++        vqshrun.s32     d3,  q11, #5
++        vadd.i32        q8,  q8,  q14
++        vadd.i32        q9,  q9,  q14
++        vadd.i32        q10, q10, q14
++        vadd.i32        q11, q11, q14
++        vmin.u16        q0,  q0,  q15
++        vmin.u16        q1,  q1,  q15
++        vst1.16         {q0, q1}, [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        pop             {r4-r9, pc}
++endfunc
++
++@ ---------------------------------------------------------------- 8x8 chroma
++
++function ff_pred8x8_vert_neon_10, export=1
++        sub             r2,  r0,  r1
++        vld1.16         {q0},     [r2]
++        mov             r3,  #8
++1:      vst1.16         {q0},     [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        bx              lr
++endfunc
++
++function ff_pred8x8_hor_neon_10, export=1
++        sub             r2,  r0,  #2
++        mov             r3,  #8
++1:      vld1.16         {d0[], d1[]}, [r2], r1
++        vst1.16         {q0},     [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        bx              lr
++endfunc
++
++@ 4 rows of q8, then 4 rows of q9.
++.macro  st8x8_10
++        vst1.16         {q8},     [r0], r1
++        vst1.16         {q8},     [r0], r1
++        vst1.16         {q8},     [r0], r1
++        vst1.16         {q8},     [r0], r1
++        vst1.16         {q9},     [r0], r1
++        vst1.16         {q9},     [r0], r1
++        vst1.16         {q9},     [r0], r1
++        vst1.16         {q9},     [r0], r1
++        bx              lr
++.endm
++
++@ d0 = [T0, T1] (sums of top 0-3, 4-7), from q0 = top row.
++.macro  sum_top10
++        sub             r2,  r0,  r1
++        vld1.16         {q0},     [r2]
++        vpaddl.u16      q0,  q0
++        vpadd.u32       d0,  d0,  d1
++.endm
++@ d1 = [L0, L1] (sums of left 0-3, 4-7).
++.macro  sum_left10
++        ldleft10        8
++        vpaddl.u16      q2,  q2
++        vpadd.u32       d1,  d4,  d5
++.endm
++
++function ff_pred8x8_dc_neon_10, export=1
++        sum_top10
++        sum_left10
++        vtrn.32         d0,  d1                     @ d0 = [T0, L0], d1 = [T1, L1]
++        vpadd.u32       d2,  d0,  d1                @ [T0 + L0, T1 + L1]
++        vrshr.u32       d2,  d2,  #3                @ [dc0, dc3]
++        vrshr.u32       d1,  d1,  #2                @ [dc1, dc2]
++        vdup.16         d16, d2[0]
++        vdup.16         d17, d1[0]
++        vdup.16         d18, d1[2]
++        vdup.16         d19, d2[2]
++        st8x8_10
++endfunc
++
++function ff_pred8x8_top_dc_neon_10, export=1
++        sum_top10
++        vrshr.u32       d0,  d0,  #2                @ [dc0, dc1]
++        vdup.16         d16, d0[0]
++        vdup.16         d17, d0[2]
++        vmov            q9,  q8
++        st8x8_10
++endfunc
++
++function ff_pred8x8_left_dc_neon_10, export=1
++        sum_left10
++        vrshr.u32       d1,  d1,  #2                @ [dc0, dc2]
++        vdup.16         q8,  d1[0]
++        vdup.16         q9,  d1[2]
++        st8x8_10
++endfunc
++
++function ff_pred8x8_128_dc_neon_10, export=1
++        vmov.i16        q8,  #512
++        vmov            q9,  q8
++        st8x8_10
++endfunc
++
++@ top_dc, then the top-left 4x4 is DC of its own top and left.
++function ff_pred8x8_l0t_dc_neon_10, export=1
++        sum_top10
++        sum_left10
++        vadd.u32        d2,  d0,  d1                @ [T0 + L0, ...]
++        vrshr.u32       d2,  d2,  #3
++        vrshr.u32       d0,  d0,  #2                @ [T0', T1']
++        vdup.16         d16, d2[0]
++        vdup.16         d17, d0[2]
++        vdup.16         d18, d0[0]
++        vdup.16         d19, d0[2]
++        st8x8_10
++endfunc
++
++@ dc, then the top-left 4x4 is the DC of its top only.
++function ff_pred8x8_0lt_dc_neon_10, export=1
++        sum_top10
++        sum_left10
++        vrshr.u32       d3,  d0,  #2                @ T0' (lane 0)
++        vtrn.32         d0,  d1                     @ d0 = [T0, L0], d1 = [T1, L1]
++        vpadd.u32       d2,  d0,  d1
++        vrshr.u32       d2,  d2,  #3                @ [., dc3]
++        vrshr.u32       d1,  d1,  #2                @ [dc1, dc2]
++        vdup.16         d16, d3[0]
++        vdup.16         d17, d1[0]
++        vdup.16         d18, d1[2]
++        vdup.16         d19, d2[2]
++        st8x8_10
++endfunc
++
++@ left_dc, then the bottom 4 rows are 512.
++function ff_pred8x8_l00_dc_neon_10, export=1
++        sum_left10
++        vrshr.u32       d1,  d1,  #2
++        vdup.16         q8,  d1[0]
++        vmov.i16        q9,  #512
++        st8x8_10
++endfunc
++
++@ left_dc, then the top 4 rows are 512.
++function ff_pred8x8_0l0_dc_neon_10, export=1
++        sum_left10
++        vrshr.u32       d1,  d1,  #2
++        vmov.i16        q8,  #512
++        vdup.16         q9,  d1[2]
++        st8x8_10
++endfunc
++
++function ff_pred8x8_plane_neon_10, export=1
++        push            {r4-r9, lr}
++        plane_hv10      4
++        add             r12, r6,  r6,  lsl #4       @ H = (17H + 16) >> 5
++        add             r12, r12, #16
++        asr             r6,  r12, #5
++        add             r12, r7,  r7,  lsl #4       @ V = (17V + 16) >> 5
++        add             r12, r12, #16
++        asr             r7,  r12, #5
++        add             r8,  r8,  r9
++        add             r8,  r8,  #1
++        lsl             r8,  r8,  #4
++        add             r9,  r6,  r7
++        add             r9,  r9,  r9,  lsl #1       @ 3 * (H + V)
++        sub             r8,  r8,  r9                @ a
++        movrel          r2,  pred10_ramp
++        vld1.32         {q0, q1}, [r2,:128]
++        vdup.32         q12, r6
++        vdup.32         q13, r8
++        vdup.32         q14, r7
++        vmul.i32        q8,  q0,  q12
++        vmul.i32        q9,  q1,  q12
++        vadd.i32        q8,  q8,  q13
++        vadd.i32        q9,  q9,  q13
++        vmvn.i16        q15, #0xfc00
++        mov             r3,  #8
++1:      vqshrun.s32     d0,  q8,  #5
++        vqshrun.s32     d1,  q9,  #5
++        vadd.i32        q8,  q8,  q14
++        vadd.i32        q9,  q9,  q14
++        vmin.u16        q0,  q0,  q15
++        vst1.16         {q0},     [r0], r1
++        subs            r3,  r3,  #1
++        bne             1b
++        pop             {r4-r9, pc}
++endfunc
++
++const   pred10_ramp, align=4
++        .long           0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
++endconst
+diff --git a/libavcodec/arm/h264pred_init_arm.c b/libavcodec/arm/h264pred_init_arm.c
+index cc324d7..0544523 100644
+--- a/libavcodec/arm/h264pred_init_arm.c
++++ b/libavcodec/arm/h264pred_init_arm.c
+@@ -45,6 +45,26 @@ void ff_pred8x8_0lt_dc_neon(uint8_t *src, ptrdiff_t stride);
+ void ff_pred8x8_l00_dc_neon(uint8_t *src, ptrdiff_t stride);
+ void ff_pred8x8_0l0_dc_neon(uint8_t *src, ptrdiff_t stride);
+ 
++#define P10(name) void ff_pred##name##_neon_10(uint8_t *src, ptrdiff_t stride);
++P10(16x16_vert)
++P10(16x16_hor)
++P10(16x16_plane)
++P10(16x16_dc)
++P10(16x16_128_dc)
++P10(16x16_left_dc)
++P10(16x16_top_dc)
++P10(8x8_vert)
++P10(8x8_hor)
++P10(8x8_plane)
++P10(8x8_dc)
++P10(8x8_128_dc)
++P10(8x8_left_dc)
++P10(8x8_top_dc)
++P10(8x8_l0t_dc)
++P10(8x8_0lt_dc)
++P10(8x8_l00_dc)
++P10(8x8_0l0_dc)
++
+ static av_cold void h264_pred_init_neon(H264PredContext *h, int codec_id,
+                                         const int bit_depth,
+                                         const int chroma_format_idc)
+@@ -52,6 +72,35 @@ static av_cold void h264_pred_init_neon(H264PredContext *h, int codec_id,
+ #if HAVE_NEON
+     const int high_depth = bit_depth > 8;
+ 
++    if (bit_depth == 10) {
++        if (chroma_format_idc <= 1) {
++            h->pred8x8[VERT_PRED8x8     ] = ff_pred8x8_vert_neon_10;
++            h->pred8x8[HOR_PRED8x8      ] = ff_pred8x8_hor_neon_10;
++            if (codec_id != AV_CODEC_ID_VP7 && codec_id != AV_CODEC_ID_VP8)
++                h->pred8x8[PLANE_PRED8x8] = ff_pred8x8_plane_neon_10;
++            h->pred8x8[DC_128_PRED8x8   ] = ff_pred8x8_128_dc_neon_10;
++            if (codec_id != AV_CODEC_ID_RV40 && codec_id != AV_CODEC_ID_VP7 &&
++                codec_id != AV_CODEC_ID_VP8) {
++                h->pred8x8[DC_PRED8x8     ] = ff_pred8x8_dc_neon_10;
++                h->pred8x8[LEFT_DC_PRED8x8] = ff_pred8x8_left_dc_neon_10;
++                h->pred8x8[TOP_DC_PRED8x8 ] = ff_pred8x8_top_dc_neon_10;
++                h->pred8x8[ALZHEIMER_DC_L0T_PRED8x8] = ff_pred8x8_l0t_dc_neon_10;
++                h->pred8x8[ALZHEIMER_DC_0LT_PRED8x8] = ff_pred8x8_0lt_dc_neon_10;
++                h->pred8x8[ALZHEIMER_DC_L00_PRED8x8] = ff_pred8x8_l00_dc_neon_10;
++                h->pred8x8[ALZHEIMER_DC_0L0_PRED8x8] = ff_pred8x8_0l0_dc_neon_10;
++            }
++        }
++        h->pred16x16[DC_PRED8x8     ] = ff_pred16x16_dc_neon_10;
++        h->pred16x16[VERT_PRED8x8   ] = ff_pred16x16_vert_neon_10;
++        h->pred16x16[HOR_PRED8x8    ] = ff_pred16x16_hor_neon_10;
++        h->pred16x16[LEFT_DC_PRED8x8] = ff_pred16x16_left_dc_neon_10;
++        h->pred16x16[TOP_DC_PRED8x8 ] = ff_pred16x16_top_dc_neon_10;
++        h->pred16x16[DC_128_PRED8x8 ] = ff_pred16x16_128_dc_neon_10;
++        if (codec_id != AV_CODEC_ID_SVQ3 && codec_id != AV_CODEC_ID_RV40 &&
++            codec_id != AV_CODEC_ID_VP7 && codec_id != AV_CODEC_ID_VP8)
++            h->pred16x16[PLANE_PRED8x8  ] = ff_pred16x16_plane_neon_10;
++        return;
++    }
+     if (high_depth)
+         return;
+ 
 diff --git a/libavcodec/arm/h264qpel10_neon.S b/libavcodec/arm/h264qpel10_neon.S
 new file mode 100755
 index 0000000..6176197

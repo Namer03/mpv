@@ -243,6 +243,10 @@ struct esplus {
     // seek_done, error 0xfe6c1008; S95C, Love is War, 2026-12-08).
     void *giveback[ESPLUS_FQ * 4];
     int giveback_n, st_giveback;
+    // The streams as last given to the TV, to set a new player up the same way.
+    es_video_info vi;
+    es_audio_info ai;
+    void *vi_codec;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -1213,6 +1217,11 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
         goto done;
     }
     e->configured[ESPLUS_VIDEO] = true;
+    talloc_free(e->vi_codec);
+    e->vi_codec = info->codec_data_len > 0 ?
+        talloc_memdup(e, info->codec_data, info->codec_data_len) : NULL;
+    e->vi = vi;
+    e->vi.codec_data = e->vi_codec;
     ok = true;
 done:
     mp_mutex_unlock(&lock);
@@ -1253,6 +1262,7 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
     e->audio_ch = channels;
     e->audio_bits = bits;
     e->audio_rate = rate;
+    e->ai = ai;
     if (channels > 2 || bits != 16 || rate != 48000)
         MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     if (e->prepared && fn.activate(e->h, ESPLUS_AUDIO))
@@ -1347,6 +1357,44 @@ void esplus_poll(struct esplus *e)
     mp_mutex_unlock(&lock);
 }
 
+/* mpv draws the video: a seek sets a new TV player up at the new place
+ * instead of asking the TV to seek. After esplusplayer_seek the TV took the
+ * packets (~1200 video, 0.5 s of audio) but decoded no picture and never
+ * sent seek_done (error 0xfe6c1008 ~20 s later, then Nuvio reopened the file;
+ * S95C, Love is War, 2026-12-08), while a player set up at a point mid-file
+ * plays at once. Called with `lock` held. */
+static void gl_rebuild(struct esplus *e, double pos)
+{
+    bool cfg[2] = {e->configured[0], e->configured[1]};
+    int64_t t0 = mp_time_ns();
+    teardown(e);
+    if (!ensure_open(e)) {
+        MP_ERR(e, "mpv video: no new TV player for the seek\n");
+        return;
+    }
+    if (cfg[ESPLUS_VIDEO] && fn.set_video_stream_info(e->h, &e->vi)) {
+        MP_ERR(e, "mpv video: the new TV player refused the video stream\n");
+        atomic_store(&e->failed, true);
+        return;
+    }
+    if (cfg[ESPLUS_AUDIO] && fn.set_audio_stream_info(e->h, &e->ai)) {
+        MP_ERR(e, "mpv video: the new TV player refused the audio stream\n");
+        atomic_store(&e->failed, true);
+        return;
+    }
+    e->configured[0] = cfg[0];
+    e->configured[1] = cfg[1];
+    maybe_prepare(e);
+    mp_mutex_lock(&e->fq_lock);
+    e->seek_t = mp_time_ns();
+    e->seek_frame_logged = false;
+    mp_mutex_unlock(&e->fq_lock);
+    atomic_store(&e->seek_sub[0], 0);
+    atomic_store(&e->seek_sub[1], 0);
+    MP_INFO(e, "mpv video: seek to %.3f s: a new TV player set up there (%.0f ms)\n",
+            pos, (mp_time_ns() - t0) / 1e6);
+}
+
 static enum esplus_submit submit_ex(struct esplus *e, enum esplus_stream type,
                                     const void *data, int len, double pts,
                                     double duration, const struct esplus_hdr_info *hi)
@@ -1369,6 +1417,10 @@ static enum esplus_submit submit_ex(struct esplus *e, enum esplus_stream type,
         res = ESPLUS_AGAIN;
         if (atomic_load(&e->failed) || !e->h || e->closing || !e->seek_pending)
             goto done;
+        if (e->gl) {
+            gl_rebuild(e, ms / 1e3);
+            goto done;   // the packet goes in once the new player is ready
+        }
         MP_VERBOSE(e, "seek to %.3f (%s thread %lu)\n", ms / 1e3, type ? "video" : "audio",
                    (unsigned long)syscall(SYS_gettid));
         atomic_store(&e->seeking, true);

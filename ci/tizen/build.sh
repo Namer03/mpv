@@ -193,7 +193,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
     "-Dc_link_args=-L$prefix/lib -Wl,--exclude-libs,$static -lxml2 -lmbedtls -lmbedx509 -lmbedcrypto -l:libstdc++.a -lm"
 # The static libraries above come in through link args, which ninja does not
 # track: drop the old libmpv so a rebuilt dependency is always linked in.
-rm -f "$work/mpv"/libmpv.so*
+find "$work/mpv" -maxdepth 1 -name "libmpv.so*" ! -type d -delete
 meson compile -C "$work/mpv"
 
 out=$work/out

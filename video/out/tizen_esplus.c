@@ -23,6 +23,7 @@
 
 enum {
     MODE_DST_ROI = 5,
+    DISPLAY_NONE = 0,
     DISPLAY_OVERLAY = 1,
     SUBMIT_FULL = 3,
     SUBMIT_SUCCESS = 4,
@@ -105,6 +106,7 @@ static struct {
     int (*seek)(void *, uint64_t);
     int (*get_playing_time)(void *, uint64_t *);
     int (*set_ecore_display)(void *, int, void *, int, int, int, int);
+    int (*set_display)(void *, int, void *);
     int (*set_display_mode)(void *, int);
     int (*set_display_roi)(void *, int, int, int, int);
     int (*set_display_visible)(void *, bool);
@@ -272,7 +274,7 @@ static bool load(struct mp_log *log)
 #define OPT(name) *(void **)&fn.name = dlsym(lib, "esplusplayer_" #name);
     OPT(set_video_frame_buffer_type) OPT(set_media_packet_video_decoded_cb)
     OPT(decoded_buffer_destroy) OPT(get_render_time_offset)
-    OPT(set_video_frame_buffer_scale_resolution)
+    OPT(set_video_frame_buffer_scale_resolution) OPT(set_display)
 #undef OPT
     void *tl = dlopen("libtbm.so.1", RTLD_LAZY);
     if (!tl)
@@ -1014,6 +1016,14 @@ static bool ensure_open(struct esplus *e)
             MP_ERR(e, "mpv video: this esplusplayer cannot hand frames back\n");
             e->gl = 0;
         } else {
+            // No display bound: the TV routed its decoder to a fakesink and the
+            // decoded-frame callback never ran (0 frames, black screen; S95C,
+            // Love is War, 2026-12-08). The only run that got frames back had a
+            // display set; esplusplayer's API wants type NONE when the app
+            // takes the frames.
+            int r0 = fn.set_display ? fn.set_display(e->h, DISPLAY_NONE, NULL) : -1;
+            MP_INFO(e, "mpv video: display type NONE -> %d%s\n", r0,
+                    fn.set_display ? "" : " (no esplusplayer_set_display)");
             int r1 = fn.set_video_frame_buffer_type(e->h, e->glbuf);
             int r3 = 0;
             if (r1 && e->glbuf != FRAME_BUFFER_COPY) {

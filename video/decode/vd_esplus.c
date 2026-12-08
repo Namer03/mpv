@@ -34,6 +34,9 @@ struct priv {
     // mpv draws the video (MPV_ESPLUS_VIDEO=gl): the TV player's decoded
     // frames are output instead of placeholders for the video plane.
     bool gl;
+    // The TV's frames come as NV12 copies in mpv's memory (esplus_gl_copy):
+    // output as plain software frames, uploaded by mpv's renderer.
+    bool glcopy;
     bool eos_sent;
     // mpv draws the video: one black stand-in picture at the first packet's
     // time after setup and after each seek. mpv starts its audio only once it
@@ -184,10 +187,39 @@ static void emit_gl(struct mp_filter *f, struct esplus_frame *fr)
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mpi));
 }
 
+// A copied frame: the TV's buffer already went back, only the copy is output.
+static void emit_copy(struct mp_filter *f, struct esplus_frame *fr)
+{
+    struct priv *p = f->priv;
+
+    struct mp_image *img = fr->img;
+    fr->img = NULL;
+    double pts = fr->pts, dur = fr->dur;
+    esplus_frame_release(fr);
+    struct mp_image_params par = p->params;
+    par.w = MPMIN(img->w, p->params.w);
+    par.h = MPMIN(img->h, p->params.h);
+    mp_image_set_params(img, &par);
+    img->pts = pts;
+    img->pkt_duration = dur > 0 ? dur : -1;
+    mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, img));
+}
+
 // The black stand-in picture (no TV buffer: the GL mapper draws nothing new).
 static void emit_placeholder(struct mp_filter *f, double pts)
 {
     struct priv *p = f->priv;
+
+    if (p->glcopy) {
+        struct mp_image *img = mp_image_alloc(p->params.imgfmt, p->params.w, p->params.h);
+        MP_HANDLE_OOM(img);
+        mp_image_set_params(img, &p->params);
+        mp_image_clear(img, 0, 0, img->w, img->h);
+        img->pts = pts;
+        mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, img));
+        MP_VERBOSE(p, "stand-in picture at %.3f so mpv starts its audio\n", pts);
+        return;
+    }
 
     struct esplus_frame *keep = talloc_zero(NULL, struct esplus_frame);
     keep->pts = pts;
@@ -225,7 +257,14 @@ static void process_gl(struct mp_filter *f)
                 mp_filter_internal_mark_progress(f);
             } else {
                 p->ph_out = false;
-                emit_gl(f, &fr);
+                if (fr.img) {
+                    emit_copy(f, &fr);
+                } else if (p->glcopy) {
+                    esplus_frame_release(&fr);   // not copied: never in place
+                    mp_filter_internal_mark_progress(f);
+                } else {
+                    emit_gl(f, &fr);
+                }
             }
         } else if (p->eos_sent && esplus_video_eos(p->esplus)) {
             p->eos_sent = false;
@@ -588,9 +627,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         gl = p->gl = false;
     }
     p->ph_due = gl;
+    p->glcopy = gl && esplus_gl_copy(p->esplus);
 
     p->params = (struct mp_image_params){
-        .imgfmt = gl ? IMGFMT_ESPLUS_GL : IMGFMT_ESPLUS,
+        .imgfmt = p->glcopy ? IMGFMT_NV12 : gl ? IMGFMT_ESPLUS_GL : IMGFMT_ESPLUS,
         // No sub-format: mpv's autoconvert passes a hardware frame straight
         // to the VO only when (imgfmt, hw_subfmt) matches the VO's list, whose
         // sub-formats are 0; esplus-gl[nv12] went to a converter that cannot
@@ -616,7 +656,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
         }
     }
     if (gl)
-        MP_INFO(p, "%s %dx%d decoded by the TV, drawn by mpv\n", codec->codec, w, h);
+        MP_INFO(p, "%s %dx%d decoded by the TV, drawn by mpv%s\n", codec->codec, w, h,
+                p->glcopy ? " from copies of its frames" : "");
     else
         MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
     return &p->public;

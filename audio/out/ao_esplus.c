@@ -75,8 +75,11 @@ static int init(struct ao *ao)
     int max_ch = 2, bits = 16;
     if (surround)
         esplus_audio_limits(&max_ch, &bits);
+    // The track's own rate until the ladder's last step (stereo S16 at 48 kHz,
+    // what always worked).
     int rate = ao->samplerate;
-    if (!surround || (rate != 44100 && rate != 48000 && rate != 96000))
+    bool last_step = max_ch == 2 && bits == 16;
+    if (!surround || last_step || (rate != 44100 && rate != 48000 && rate != 96000))
         rate = 48000;
 
     struct mp_chmap_sel sel = {0};

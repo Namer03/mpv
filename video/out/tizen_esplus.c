@@ -337,7 +337,8 @@ static void on_prepared(bool ok, void *ud)
     struct esplus *e = ud;
     mp_verbose(e->log, "prepare done ok=%d (thread %lu)\n", ok, (unsigned long)syscall(SYS_gettid));
     atomic_store(&e->prepare_result, ok ? 1 : -1);
-    if (!ok && e->configured[ESPLUS_AUDIO] && (e->audio_ch > 2 || e->audio_bits != 16)) {
+    if (!ok && e->configured[ESPLUS_AUDIO] &&
+        (e->audio_ch > 2 || e->audio_bits != 16 || e->audio_rate != 48000)) {
         // More than stereo S16 first: step the audio down before blaming the
         // video. Nuvio reads this line and reopens at the same point.
         int lv = atomic_load(&audio_level);
@@ -1087,7 +1088,7 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
     e->audio_ch = channels;
     e->audio_bits = bits;
     e->audio_rate = rate;
-    if (channels > 2 || bits != 16)
+    if (channels > 2 || bits != 16 || rate != 48000)
         MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     if (e->prepared && fn.activate(e->h, ESPLUS_AUDIO))
         MP_ERR(e, "could not activate the audio stream\n");

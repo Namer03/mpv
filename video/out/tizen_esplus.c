@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -13,6 +14,11 @@
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 #include "tizen_esplus.h"
+
+// The webOS sysroot's headers predate AT_HWCAP2 (Linux: 26).
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
 
 
 enum {
@@ -768,6 +774,12 @@ struct esplus *esplus_get(struct mp_log *log)
             mp_mutex_init(&session->roi_lock);
             mp_mutex_init(&session->probe_lock);
             mp_mutex_init(&session->fq_lock);
+            // FFmpeg reads https with mbedTLS on mpv's demux thread. Built with
+            // its Armv8 AES path (ci/tizen/build.sh), it uses the CPU's AES and
+            // PMULL instructions when the kernel reports them, else plain C.
+            bool aes = getauxval(AT_HWCAP2) & 1;
+            MP_INFO(session, "https: the CPU %s AES instructions: mbedTLS decrypts %s\n",
+                    aes ? "has" : "has no", aes ? "in hardware" : "in software");
         }
         e = session;
         e->refs++;

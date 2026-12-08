@@ -236,6 +236,13 @@ struct esplus {
     bool seek_frame_logged;
     void *held_surf[ESPLUS_FQ];
     int held_n;
+    // Frames not kept (decoded before a seek, no room) go back to the TV from
+    // mpv's threads, never from inside the TV's frame callback: given back
+    // there they were lost, and after 15-17 of them the TV's decoder had no
+    // buffer left, so a seek never finished in "mpv draws" (no frames, no
+    // seek_done, error 0xfe6c1008; S95C, Love is War, 2026-12-08).
+    void *giveback[ESPLUS_FQ * 4];
+    int giveback_n, st_giveback;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -645,11 +652,34 @@ static void on_frame_gl(const void *pkt, void *ud)
         e->st_last_pts = e->fq[e->fq_n - 1].pts;
         keep = true;
     }
+    bool later = false;
+    if (!keep && e->giveback_n < MP_ARRAY_SIZE(e->giveback)) {
+        e->giveback[e->giveback_n++] = (void *)pkt;
+        later = true;
+    }
     mp_mutex_unlock(&e->fq_lock);
-    if (!keep && h && fn.decoded_buffer_destroy)
+    if (!keep && !later && h && fn.decoded_buffer_destroy)
         fn.decoded_buffer_destroy(h, (void *)pkt);
-    if (keep)
-        wake(e, ESPLUS_VIDEO);
+    wake(e, ESPLUS_VIDEO);
+}
+
+// Called with `lock` held, from mpv's threads (advance).
+static void gl_give_back(struct esplus *e)
+{
+    void *q[MP_ARRAY_SIZE(e->giveback)];
+    mp_mutex_lock(&e->fq_lock);
+    int n = e->giveback_n;
+    memcpy(q, e->giveback, n * sizeof(q[0]));
+    e->giveback_n = 0;
+    bool first = n && !e->st_giveback;
+    e->st_giveback += n;
+    mp_mutex_unlock(&e->fq_lock);
+    if (!n || !e->h || !fn.decoded_buffer_destroy)
+        return;
+    for (int i = 0; i < n; i++)
+        fn.decoded_buffer_destroy(e->h, q[i]);
+    if (first)
+        MP_INFO(e, "mpv video: %d frame(s) not shown given back to the TV from mpv's thread\n", n);
 }
 
 // Drop the queued frames (seek, teardown). Never with `fq_lock` held.
@@ -777,10 +807,11 @@ static void gl_report(struct esplus *e, int64_t now)
     MP_INFO(e, "mpv video: %d frames in (%.1f fps), %d to mpv, %d back to the "
             "TV; dropped %d at seeks, %d no room; queued %d, held by mpv %d; "
             "newest frame %+lld ms vs playing time; %d older than the one "
-            "before, %d into a buffer mpv still held\n",
+            "before, %d into a buffer mpv still held; %d not shown given back "
+            "from mpv's thread\n",
             in, in / secs, out, e->st_ret, e->st_drop_seek, e->st_drop_full,
             e->fq_n, e->gl_held, (long long)e->st_last_pts - (long long)ms,
-            e->st_back, e->st_reuse);
+            e->st_back, e->st_reuse, e->st_giveback);
     e->st_in_win = e->st_in;
     e->st_out_win = e->st_out;
     int64_t seek_t = e->seek_t;
@@ -868,6 +899,7 @@ static void teardown(struct esplus *e)
     probe_release(e);
     if (e->gl) {
         gl_drop_queue(e, true);
+        gl_give_back(e);
         atomic_fetch_add(&e->gen, 1);   // frames mpv still holds are not given back
     }
     fn.stop(e->h);
@@ -886,6 +918,7 @@ static void teardown(struct esplus *e)
     e->st_ret = e->st_in_win = e->st_out_win = 0;
     e->st_prev_pts = 0;
     e->st_back = e->st_reuse = e->st_logged = e->held_n = 0;
+    e->giveback_n = e->st_giveback = 0;
     e->seek_t = 0;
     e->seek_frame_logged = false;
     mp_mutex_unlock(&e->fq_lock);
@@ -1261,6 +1294,8 @@ static void advance(struct esplus *e)
 {
     if (!e->h)
         return;
+    if (e->gl)
+        gl_give_back(e);
     apply_roi(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {
         e->prepared = true;

@@ -143,8 +143,12 @@ if [ ! -f "$work/ffmpeg/.done" ]; then
 fi
 
 fetch freetype https://github.com/freetype/freetype.git 5c79d6cd1ac73d70a55f3d963fb568aa32f6d794
+# No SLP vectorizing: gcc 14 vectorizes FT_Matrix_Multiply(_Scaled) with NEON
+# wrongly, and CFF/CID fonts then lose their 1/1000 font matrix (Hiragino
+# Kaku Gothic ProN loads 1000 times too big, so libass draws none of it).
 meson_dep freetype -Dtests=disabled -Dharfbuzz=disabled -Dbrotli=disabled \
-    -Dbzip2=disabled -Dpng=disabled -Dzlib=disabled -Derror_strings=false
+    -Dbzip2=disabled -Dpng=disabled -Dzlib=disabled -Derror_strings=false \
+    "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -fno-tree-slp-vectorize"
 
 fetch fribidi https://github.com/fribidi/fribidi.git c928e4c77549de59e057f72bbbec1e38ce8b43bd
 meson_dep fribidi -Ddocs=false -Dbin=false -Dtests=false

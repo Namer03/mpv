@@ -1390,6 +1390,18 @@ static void workers_start(struct sd *sd)
         cpus = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
         want = MPMIN(3, cpus - 1);
+#ifdef HAVE_NV_ENGINE
+        // Nuvio's engine: one render-ahead thread. Each thread has its own
+        // libass renderers and caches; with three, every frame met a cold
+        // cache (libass 22 ms per frame on the S95C, the 4 cores at 90-97%,
+        // 85 video frames dropped in a busy scene), where one thread renders
+        // the frames in order on warm caches, as Nuvio's own renderer does.
+        // MPV_NV_WORKERS=1..3 overrides it (tests).
+        if (ctx->nv_engine_on) {
+            const char *nw = getenv("MPV_NV_WORKERS");
+            want = nw && atoi(nw) > 0 ? atoi(nw) : 1;
+        }
+#endif
     }
     want = MPMIN(want, MAX_WORKERS);
     if (want <= 0)

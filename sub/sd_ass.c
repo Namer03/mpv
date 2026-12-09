@@ -555,13 +555,13 @@ static void assobjects_init(struct sd *sd)
     const char *cache_mb = getenv("MPV_NV_SIGN_CACHE_MB");
     ctx->nv_engine_on = !eng || strcmp(eng, "0");
     ctx->nv_phases = phases ? MPCLAMP(atoi(phases), 1, 8) : 8;
-    int mb = cache_mb ? MPCLAMP(atoi(cache_mb), 8, 512) : 64;
+    int sign_mb = cache_mb ? MPCLAMP(atoi(cache_mb), 8, 512) : 64;
     if (ctx->nv_engine_on)
-        ctx->nv_cache = nv_rigid_cache_create((size_t)mb << 20);
+        ctx->nv_cache = nv_rigid_cache_create((size_t)sign_mb << 20);
     ctx->nv_engine_on = !!ctx->nv_cache;
     MP_INFO(sd, "Nuvio subtitle engine: %s (moving signs in 1/%d px steps, "
             "sign cache %d MB)\n", ctx->nv_engine_on ? "on" : "off",
-            ctx->nv_phases, mb);
+            ctx->nv_phases, sign_mb);
 #endif
     enable_output(sd, true);
     ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);

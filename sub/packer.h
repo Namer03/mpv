@@ -41,6 +41,12 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
 void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
                                   ASS_Image *soft, int k, bool changed,
                                   bool video_color_space, struct sub_bitmaps *out);
+
+// Nuvio engine (sub/nv_engine.h): its parts, already merged in stacking order.
+struct nv_part;
+void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
+                           int num_parts, bool changed, bool video_color_space,
+                           struct sub_bitmaps *out);
 #endif
 
 #if HAVE_SUBRANDR

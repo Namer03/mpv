@@ -32,6 +32,7 @@
 
 #include "common/common.h"
 #include "packer.h"
+#include "nv_engine.h"
 #include "img_convert.h"
 #include "osd.h"
 #include "video/out/bitmap_packer.h"
@@ -394,6 +395,51 @@ void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
     res.parts = p->cached_parts;
     res.num_parts = n;
     talloc_free(refs);
+
+    if (!pack_libass(p, &res))
+        return;
+
+    *out = res;
+    p->cached_subs = res;
+    p->cached_subs.change_id = 0;
+    p->cached_subs_valid = true;
+}
+#endif
+
+#ifdef ASS_NV_SPLIT
+void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
+                           int num_parts, bool changed, bool video_color_space,
+                           struct sub_bitmaps *out)
+{
+    if (p->cached_subs_valid && !changed &&
+        p->cached_subs.format == SUBBITMAP_LIBASS)
+    {
+        *out = p->cached_subs;
+        return;
+    }
+
+    *out = (struct sub_bitmaps){.change_id = 1};
+    p->cached_subs_valid = false;
+
+    MP_TARRAY_GROW(p, p->cached_parts, num_parts);
+    for (int i = 0; i < num_parts; i++) {
+        const struct nv_part *s = &parts[i];
+        p->cached_parts[i] = (struct sub_bitmap){
+            .bitmap = (void *)s->bitmap,
+            .stride = s->stride,
+            .libass.color = s->color,
+            .w = s->w, .h = s->h,
+            .dw = s->dw, .dh = s->dh,
+            .x = s->x, .y = s->y,
+        };
+    }
+    struct sub_bitmaps res = {
+        .change_id = changed,
+        .format = SUBBITMAP_LIBASS,
+        .video_color_space = video_color_space,
+        .parts = p->cached_parts,
+        .num_parts = num_parts,
+    };
 
     if (!pack_libass(p, &res))
         return;

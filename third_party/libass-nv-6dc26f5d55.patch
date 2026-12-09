@@ -1683,6 +1683,23 @@ index 0a97960..6713870 100644
      int extract_fonts;
      char **style_overrides;
  
+diff --git a/libass/ass_outline.c b/libass/ass_outline.c
+index 567e0ba..b389256 100644
+--- a/libass/ass_outline.c
++++ b/libass/ass_outline.c
+@@ -422,7 +422,11 @@ bool ass_outline_scale_pow2(ASS_Outline *outline, const ASS_Outline *source,
+  */
+ static bool reserve_temporary_outline(ASS_Outline *outline, size_t points, size_t segments);
+ 
+-#if !defined(__aarch64__) && defined(__arm__) && !defined(__SOFTFP__) && \
++/* Nuvio: the VFP rounding path below is off. On 32-bit Arm (Tizen, armv7
++ * softfp) it turned every transformed outline into garbage: glyphs in
++ * shards, drawings as spikes or missing (S95C, 09/12/2026; mpvNova-libass
++ * 1be12b7 on). lrint() is used instead, as before that commit. */
++#if 0 && !defined(__aarch64__) && defined(__arm__) && !defined(__SOFTFP__) && \
+     defined(__ARM_FP) && (__ARM_FP & 8) && (defined(__GNUC__) || defined(__clang__))
+ #define ASS_ARMV7_VFP_LRINT 1
+ static inline int32_t armv7_lrint(double x)
 diff --git a/libass/ass_parse.c b/libass/ass_parse.c
 index 894ba94..90268d6 100644
 --- a/libass/ass_parse.c

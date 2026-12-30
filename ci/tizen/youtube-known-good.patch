@@ -1,0 +1,56 @@
+diff --git a/video/decode/vd_esplus.c b/video/decode/vd_esplus.c
+index f0201d3181..ee2f8388a3 100644
+--- a/video/decode/vd_esplus.c
++++ b/video/decode/vd_esplus.c
+@@ -104,9 +104,11 @@ static bool has_iso_config(const struct mp_codec_params *c)
+ 
+ static bool convert(struct priv *p, struct demux_packet *pkt)
+ {
+-    av_packet_unref(p->out);
++    // No converter (H.264 from MPEG-TS, VP9): p->out was never allocated
++    // and unref crashed on the first packet (S95C, yttv, 2026-12-13).
+     if (!p->bsf)
+         return true;
++    av_packet_unref(p->out);
+     mp_set_av_packet(p->in, pkt, &p->bsf->time_base_in);
+     AVPacket *ref = av_packet_clone(p->in);
+     mp_set_av_packet(p->in, NULL, NULL);
+@@ -611,7 +613,11 @@ static struct mp_decoder *create(struct mp_filter *parent,
+         .fps_num = codec->fps > 0 ? lrint(codec->fps * 1000) : 0,
+         .fps_den = codec->fps > 0 ? 1000 : 0,
+     };
+-    if (!p->bsf && codec->extradata_size > 0) {
++    // Annex B setup data (H.264/HEVC from MPEG-TS, as YouTube's HLS): the TV
++    // reads codec_data as avcC/hvcC; yttv crashed in prepare with it (S95C,
++    // 2026-12-13). TS repeats SPS/PPS before keyframes, so send none.
++    bool annexb = codecs[index].bsf && !has_iso_config(codec);
++    if (!p->bsf && !annexb && codec->extradata_size > 0) {
+         vi.codec_data = codec->extradata;
+         vi.codec_data_len = codec->extradata_size;
+     }
+diff --git a/video/out/tizen_esplus.c b/video/out/tizen_esplus.c
+index add4bd0d40..1e24f6669d 100644
+--- a/video/out/tizen_esplus.c
++++ b/video/out/tizen_esplus.c
+@@ -1656,12 +1656,18 @@ void esplus_submit_eos(struct esplus *e, enum esplus_stream type)
+ void esplus_flush(struct esplus *e, enum esplus_stream type)
+ {
+     mp_mutex_lock(&lock);
+-    if (e->h && e->prepared)
++    // An audio-only flush is no seek: mpv resets its audio output when it
++    // starts the audio after syncing it to the video, and that "seek" while
++    // the TV prepared never finished (no seek_done, the picture stood at the
++    // resume point; yttv, S95C, 2026-12-13). A real seek resets the video
++    // decoder as well.
++    bool seek = type == ESPLUS_VIDEO || !e->configured[ESPLUS_VIDEO];
++    if (seek && e->h && e->prepared)
+         e->seek_pending = true;
+-    else if (e->h && e->preparing)
++    else if (seek && e->h && e->preparing)
+         e->seek_after_prepare = true;
+     atomic_store(&e->eos_seen, false);
+-    if (e->gl)
++    if (seek && e->gl)
+         gl_drop_queue(e, true);
+     mp_mutex_unlock(&lock);
+ }

@@ -1920,6 +1920,14 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
             type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
             state_name(state_of(e->h)), e->jump_busy ? ", a new player is on its way" :
             e->h && e->prepared ? "" : ", no seek will follow");
+    // Without MPV_ESPLUS_VIDEO_SYNC a flush of the audio alone is no seek: mpv resets
+    // its audio output when it starts the sound after syncing it to the video, and
+    // that "seek" never finished (the picture stood at the resume point; yttv, S95C,
+    // 2026-12-13). A real seek resets the video decoder as well.
+    if (type == ESPLUS_AUDIO && e->configured[ESPLUS_VIDEO] && !esplus_pictures()) {
+        mp_mutex_unlock(&lock);
+        return;
+    }
     if (e->h && (e->prepared || (esplus_pictures() && e->preparing))) {
         if (type == ESPLUS_VIDEO)
             e->video_flushed = true;

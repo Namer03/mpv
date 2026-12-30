@@ -422,7 +422,11 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .fps_num = codec->fps > 0 ? lrint(codec->fps * 1000) : 0,
         .fps_den = codec->fps > 0 ? 1000 : 0,
     };
-    if (!p->bsf && codec->extradata_size > 0) {
+    // Annex B setup data (H.264/HEVC from MPEG-TS, as YouTube's HLS): the TV
+    // reads codec_data as avcC/hvcC and crashed in prepare with it (yttv, S95C,
+    // 2026-12-13). TS repeats SPS/PPS before keyframes, so send none.
+    bool annexb = codecs[index].bsf && !has_iso_config(codec);
+    if (!p->bsf && !annexb && codec->extradata_size > 0) {
         vi.codec_data = codec->extradata;
         vi.codec_data_len = codec->extradata_size;
     }

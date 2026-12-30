@@ -202,6 +202,9 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
         ctx->advanced_control = true;
 
     char *renderer = get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
+    // MPV_RENDER_RENDERER=gpu, for apps that do not pass the parameter (yttv).
+    if (!renderer)
+        renderer = getenv("MPV_RENDER_RENDERER");
 
     int err = MPV_ERROR_NOT_IMPLEMENTED;
     for (int n = 0; render_backends[n]; n++) {

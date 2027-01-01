@@ -87,6 +87,17 @@ cmake_dep mbedtls -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
     -DMBEDTLS_FATAL_WARNINGS=OFF \
     -DCMAKE_C_FLAGS="-march=armv8-a+crypto -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -fPIC -DAT_HWCAP2=26"
 
+# For Matroska tracks compressed with zlib, as mkvmerge writes PGS and VobSub
+# subtitles. Its own configure, because its CMake file always adds a shared library.
+fetch zlib https://github.com/madler/zlib.git v1.3.1
+if [ ! -f "$work/zlib/.done" ]; then
+    (cd "$work/zlib" &&
+        CC="${cross}gcc" AR="${cross}ar" RANLIB="${cross}ranlib" CFLAGS="-O3 $arch_flags" \
+            ./configure --static --prefix="$prefix" &&
+        make -j"$jobs" libz.a && make install)
+    touch "$work/zlib/.done"
+fi
+
 fetch libxml2 https://gitlab.gnome.org/GNOME/libxml2.git v2.14.5
 cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF \
@@ -140,7 +151,7 @@ meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \
     -Dunwind=disabled
 
-static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
+static="libz.a:libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
 [ -f "$work/mpv/build.ninja" ] || meson setup "$work/mpv" "$src" \
     --cross-file "$work/cross.ini" --prefix "$prefix" --libdir lib \
     --buildtype release --default-library shared \
@@ -149,7 +160,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Ddvda=disabled -Dcdda=disabled -Dlibcurl=disabled \
     -Dlibdovi=disabled -Drubberband=disabled -Duchardet=disabled -Dvapoursynth=disabled \
-    -Dzimg=disabled -Dzlib=disabled -Djpeg=disabled -Dsdl2-gamepad=disabled \
+    -Dzimg=disabled -Dzlib=enabled -Djpeg=disabled -Dsdl2-gamepad=disabled \
     -Dsdl2-audio=disabled -Dsdl2-video=disabled -Dalsa=disabled -Djack=disabled \
     -Dopenal=disabled -Dpipewire=disabled -Dpulse=disabled -Dsndio=disabled \
     -Doss-audio=disabled -Daaudio=disabled -Dopensles=disabled -Daudiotrack=disabled \
